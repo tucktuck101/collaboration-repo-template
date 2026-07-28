@@ -16,19 +16,20 @@ Runs every repository check, in a predictable order:
     1. validate-agent-config     manifest, roles, policies, schemas, templates
     2. validate-skills           skill frontmatter and required sections
     3. check-agent-instructions  vendor shims match their adapters
+    4. check-branch-scope        agent-system work is on its own branch
 
   Project quality (SKIP unless the project configures the command)
-    4. format --check
-    5. lint                      includes ShellCheck over scripts/
-    6. typecheck
-    7. test                      project tests plus this repo's script tests
-    8. build
+    5. format --check
+    6. lint                      includes ShellCheck over scripts/
+    7. typecheck
+    8. test                      project tests plus this repo's script tests
+    9. build
 
 Each step prints OK, SKIP or FAIL. A SKIP is never counted as a pass. The
 summary at the end lists every step and its result.
 
 Options:
-  --quick        Repository-policy checks only (steps 1-3)
+  --quick        Repository-policy checks only (steps 1-4)
   --no-project   Same as --quick, but also runs the script tests
   -h, --help     Show this help
 
@@ -81,6 +82,7 @@ S="$REPO_ROOT/scripts"
 run_step "validate-agent-config"    "$S/validate-agent-config"
 run_step "validate-skills"          "$S/validate-skills"
 run_step "check-agent-instructions" "$S/check-agent-instructions"
+run_step "check-branch-scope"       "$S/check-branch-scope"
 
 if [[ "$QUICK" -eq 1 ]]; then
   :

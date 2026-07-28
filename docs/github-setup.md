@@ -50,6 +50,45 @@ Placeholders to replace throughout: `<OWNER>`, `<REPO>`, `<TEAM>`,
 
 ---
 
+## 0. The template master is not an instance — Required reading
+
+Everything in this document is written for a repository **generated from** the
+template. The template master itself — the repository people click *Use this
+template* on — is a different case, and treating it like an instance breaks
+every repository generated from it afterwards.
+
+**The master never runs full onboarding.** `./scripts/onboard --apply` writes
+`onboarding.yml` to the repository root and stamps `completed: true` when every
+phase succeeds. That file is not gitignored, because an instance is *supposed*
+to commit its own. If the master ever commits a completed one, every generated
+repository inherits `completed: true` and `./scripts/onboard --apply` refuses to
+run there at all — the re-run guard fires on a repository that was never
+configured. `./scripts/validate-agent-config` fails if this is ever committed,
+but the cheapest fix is not to create it.
+
+**The master still needs its own `main` protected.** Do it with the ruleset
+phase alone, and keep the answers file outside the repository:
+
+```bash
+./scripts/onboard --interactive --config ~/master-onboarding.yml
+./scripts/onboard              --config ~/master-onboarding.yml   # dry run
+./scripts/onboard --apply --phase ruleset --config ~/master-onboarding.yml
+```
+
+`--phase ruleset` deliberately does not record completion — a partial run that
+stamped itself complete would arm the re-run guard against a repository that
+was never fully configured. `--config` keeps `onboarding.yml` out of the tree.
+Skip the `people` and `checks` phases on a master: there are no collaborators to
+invite, and required status-check names do not exist until a workflow has run.
+
+**`ONBOARDING-REMAINING.md` is also per-repository output.** The master should
+not commit it either.
+
+**Branch rulesets need a public repository** on the free plan. If the master is
+private and section 5 fails with a 403, that is why.
+
+---
+
 ## 1. Create the repository — Required · [manual only]
 
 *Onboarding configures a repository that already exists; it does not create one,

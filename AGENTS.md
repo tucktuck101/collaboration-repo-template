@@ -86,6 +86,7 @@ long ad-hoc shell pipelines into a Pull Request in place of them.
 ./scripts/task-validate --issue 42        # validate artefacts against the schemas
 ./scripts/context-pack  --issue 42 --role planner
 ./scripts/check-scope   --issue 42        # changed paths vs task + plan scope
+./scripts/check-branch-scope              # agent-system work is on its own branch
 ./scripts/check-verification-freshness --issue 42
 ./scripts/pr-ready      --issue 42        # READY | READY_WITH_WARNINGS | NOT_READY
 

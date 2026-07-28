@@ -150,6 +150,24 @@ EOF
 assert_success ./scripts/validate-agent-config
 rm .github/workflows/loose.yml
 
+it "accepts an untracked onboarding.yml that records completion"
+printf 'completed: true\n' > onboarding.yml
+assert_success ./scripts/validate-agent-config
+rm -f onboarding.yml
+
+it "accepts a tracked onboarding.yml that is not yet completed"
+printf 'completed: false\n' > onboarding.yml
+git add onboarding.yml
+assert_success ./scripts/validate-agent-config
+
+it "rejects a tracked onboarding.yml that records completion"
+printf 'completed: true\n' > onboarding.yml
+git add onboarding.yml
+assert_failure ./scripts/validate-agent-config
+assert_output_contains "records completed: true"
+git rm -q --cached onboarding.yml
+rm -f onboarding.yml
+
 it "is consistent again after every mutation is reverted"
 assert_success ./scripts/validate-agent-config
 

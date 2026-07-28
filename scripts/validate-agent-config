@@ -289,6 +289,26 @@ done < <(grep -rIl -E '(-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|
            "$REPO_ROOT/.agents" "$REPO_ROOT/.github" "$REPO_ROOT/scripts" 2>/dev/null || true)
 [[ "$secret_hits" -eq 0 ]] && note "no obvious secret material found"
 
+# A completed onboarding.yml committed to the template master propagates to
+# every repository generated from it, where ./scripts/onboard --apply then
+# refuses to run at all. A generated repository is meant to commit its own, so
+# the test is "tracked AND completed", not merely "present".
+if in_git_repo && git -C "$REPO_ROOT" ls-files --error-unmatch \
+     onboarding.yml >/dev/null 2>&1; then
+  if grep -Eq '^completed:[[:space:]]*true' "$REPO_ROOT/onboarding.yml" 2>/dev/null; then
+    fail_check "onboarding.yml is tracked by Git and records completed: true.
+     In a repository generated from this template that is correct. In the
+     template master it is a bug: every generated repository would inherit it
+     and ./scripts/onboard --apply would refuse to run there. Protect the
+     master with a config outside the repository instead:
+     ./scripts/onboard --apply --phase ruleset --config <path outside the repo>"
+  else
+    note "onboarding.yml is tracked but not yet completed"
+  fi
+else
+  note "no completed onboarding.yml is committed"
+fi
+
 log ""
 if [[ "$FAILURES" -gt 0 ]]; then
   error "$FAILURES problem(s), $WARNINGS warning(s) in the agent configuration."

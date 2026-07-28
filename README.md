@@ -276,6 +276,7 @@ Taskfile.yml           optional convenience wrappers
 ./scripts/task-validate --issue 42 [--stage plan|build|verify]
 ./scripts/context-pack  --issue 42 --role planner
 ./scripts/check-scope   --issue 42
+./scripts/check-branch-scope
 ./scripts/check-verification-freshness --issue 42
 ./scripts/pr-ready      --issue 42 [--merge]
 
