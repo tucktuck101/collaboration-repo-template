@@ -99,8 +99,13 @@ if [[ -z "$BASE_REF" ]]; then
   if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$base_branch"; then
     BASE_REF="$(git -C "$REPO_ROOT" merge-base HEAD "$base_branch" 2>/dev/null || true)"
   fi
-  if [[ -z "$BASE_REF" ]]; then
-    BASE_REF="$(agentkit get "$TASK" base_commit --kind yaml --default "" 2>/dev/null || true)"
+  # On the base branch itself the merge-base is HEAD, which would compare a
+  # commit with itself. Fall back to the base commit the task recorded.
+  if [[ -z "$BASE_REF" || "$BASE_REF" == "$(current_commit)" ]]; then
+    task_base="$(agentkit get "$TASK" base_commit --kind yaml --default "" 2>/dev/null || true)"
+    if [[ -n "$task_base" && "$task_base" != "UNKNOWN" && "$task_base" != "$(current_commit)" ]]; then
+      BASE_REF="$task_base"
+    fi
   fi
 fi
 [[ -n "$BASE_REF" && "$BASE_REF" != "UNKNOWN" ]] \
