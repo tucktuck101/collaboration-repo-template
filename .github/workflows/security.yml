@@ -33,7 +33,7 @@ jobs:
     steps:
       - name: Check out the repository
         # Maintainers: pin to a full commit SHA before production use.
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -68,7 +68,7 @@ jobs:
     steps:
       - name: Check out the repository
         # Maintainers: pin to a full commit SHA before production use.
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Review dependency changes
         # Requires the Dependency Graph feature. On repositories where it is
@@ -90,7 +90,7 @@ jobs:
     steps:
       - name: Check out the repository
         # Maintainers: pin to a full commit SHA before production use.
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run the project's audit command, if configured
         run: |
