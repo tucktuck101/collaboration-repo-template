@@ -31,7 +31,7 @@ Everything below follows from that sentence.
 │      ├── .agents/roles/ ────────── permissions per role                    │
 │      ├── .agents/policies/ ─────── approvals, branching, context, limits   │
 │      ├── .agents/contracts/ ────── JSON Schema for artefact metadata       │
-│      └── .agents/templates/ ────── the five artefact templates             │
+│      └── .agents/templates/ ────── artefact templates + onboarding.yml     │
 │                                                                            │
 │  scripts/ ───────────── determinism: one interface for humans, agents, CI  │
 │  work/ISSUE-<n>/ ────── the handoff protocol, as reviewable files          │

@@ -1,0 +1,107 @@
+# Onboarding answers — what this template should become.
+# Schema: .agents/contracts/onboarding.schema.json
+# Copy to:  onboarding.yml   (repository root; it is committed on purpose)
+#
+# Fill it in yourself, or let a model interview you with the
+# .agents/skills/onboard-repository skill, or answer the questions asked by
+# ./scripts/onboard --interactive. All three produce this same file.
+#
+# Then, from the repository root:
+#   ./scripts/onboard                 # dry run — prints the plan, changes nothing
+#   ./scripts/onboard --apply         # do it
+#
+# Validate on its own with:
+#   python3 scripts/lib/agentkit.py validate \
+#     --schema .agents/contracts/onboarding.schema.json --data onboarding.yml
+#
+# Replace every <FILL_...> placeholder. Validation fails while any remain.
+# This file records settings, never credentials. Nothing here is a token, and
+# nothing here should ever become one.
+
+schema_version: "0.1"
+artifact: onboarding
+
+# Written by ./scripts/onboard --apply. Leave them alone.
+completed: false
+completed_at: null
+
+repository:
+  owner: "<FILL_OWNER_LOGIN>"        # user handle or organisation login, no leading @
+  name: "<FILL_REPOSITORY_NAME>"
+  owner_type: user                   # user | organization
+  visibility: private                # private | public
+  default_branch: main
+
+project:
+  name: "<FILL_PROJECT_NAME>"
+  # One line, in plain language. Seeds docs/vision.md and docs/prd0.md.
+  purpose: "<FILL_ONE_LINE_PURPOSE>"
+  stack: none                        # none | node | python | go | rust | other
+
+# People invited to the repository. Invitations are confirmed separately, even
+# under --apply, because un-sending one is awkward. Use [] for a solo repository.
+collaborators:
+  - handle: "<FILL_COLLABORATOR_HANDLE>"
+    permission: push                 # pull | triage | push | maintain | admin
+
+# Organisation repositories only; needs the admin:org token scope. Leave [] for
+# a repository owned by a user.
+teams: []
+
+# Written into .github/CODEOWNERS. A code owner without write access is silently
+# ignored by GitHub, so ./scripts/onboard re-checks these after invitations.
+codeowners:
+  default: ["@<FILL_OWNER_LOGIN>"]
+  # AGENTS.md, .agents, .github, scripts, docs/architecture.md, docs/decisions.
+  # Two people here if you can — this is the part worth a second reader.
+  agent_system: ["@<FILL_OWNER_LOGIN>", "@<FILL_SECOND_HANDLE>"]
+
+review:
+  required_approvals: 1
+  require_code_owner_review: true
+  dismiss_stale_reviews: true
+  require_conversation_resolution: true
+  require_last_push_approval: true
+
+merge:
+  strategy: squash                   # squash | merge | rebase
+  delete_branch_on_merge: true
+  allow_auto_merge: false            # must stay false — a human performs every merge
+
+# The branch ruleset on the default branch. Applied last, so a mistake here
+# cannot lock you out mid-run.
+ruleset:
+  name: protect-main
+  enforcement: active                # active | evaluate
+  # Left empty on the first run. Check names do not exist until a workflow has
+  # run, so fill them in afterwards with ./scripts/onboard --phase checks.
+  required_status_checks: []
+
+# Written verbatim into project.env. An empty string means "this project has no
+# such command", and the matching script then prints SKIP with a reason rather
+# than pretending to pass. Leave them empty until the project has real tooling.
+commands:
+  format: ""
+  format_check: ""
+  lint: ""
+  typecheck: ""
+  test: ""
+  build: ""
+  security: ""
+
+security:
+  contact: "<FILL_SECURITY_CONTACT>"   # how to report a vulnerability privately
+  advisory_url: ""                     # https URL, or empty
+  enable_dependabot_alerts: true
+  enable_secret_scanning: true
+  enable_push_protection: true
+  enable_private_vulnerability_reporting: true
+
+# Optional. Creating a board needs the 'project' token scope.
+project_board:
+  create: false
+  title: ""
+
+license:
+  year: "<FILL_YEAR>"
+  holder: "<FILL_COPYRIGHT_HOLDER>"

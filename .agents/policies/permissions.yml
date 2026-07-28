@@ -15,6 +15,29 @@ defaults:
   github_settings: never     # settings, rulesets, secrets and permissions are human-only
   merge: never               # agents never merge or approve Pull Requests
 
+# Named, auditable carve-outs from the defaults above. There is one. Adding a
+# second is an architecture decision, not a settings change: the default stays
+# `never` for every stage not listed here, including every role below.
+exceptions:
+  - id: repository-onboarding
+    relaxes: github_settings
+    to: once-with-human-present
+    skill: onboard-repository
+    command: ./scripts/onboard --apply
+    stage: repository creation, before any issue exists
+    conditions:
+      - a human invokes it and is present at the terminal
+      - the dry-run plan has been printed and confirmed
+      - collaborator invitations are confirmed separately, even under --apply
+      - onboarding.yml does not already record a completed run, unless the
+        human deliberately passes --force
+    never:
+      - unattended or scheduled runs
+      - any CI or GitHub Actions context
+      - any run after onboarding is complete
+      - any settings change made outside ./scripts/onboard
+    recorded_in: onboarding.yml (committed) and ONBOARDING-REMAINING.md
+
 filesystem:
   never_write:
     - .git/**
@@ -46,17 +69,23 @@ commands:
     - git show
     - git rev-parse
     - git worktree list
+  allowed_without_asking_exclusions:   # the ./scripts/* glob does not cover these
+    - ./scripts/onboard
   ask_first:
     - any package manager install or update
     - any command that writes outside the repository
     - any command that reaches the network beyond package registries and docs
     - git commit on a branch the agent does not own
+    - ./scripts/onboard and ./scripts/onboard --interactive — a dry run reads
+      live repository state, so ask before running it at all
   forbidden:
     - git push --force / --force-with-lease on shared branches
     - git rebase or git filter-branch on published history
     - git branch -D / git push --delete on branches the agent does not own
     - gh pr merge, gh pr review --approve, gh pr close
     - gh repo edit, gh api on settings, rulesets, secrets or collaborators
+    - ./scripts/onboard --apply, --force or --yes — a human runs these, never
+      an agent; see exceptions.repository-onboarding
     - anything that disables, skips or excludes a test, lint rule or security scan
 
 roles:

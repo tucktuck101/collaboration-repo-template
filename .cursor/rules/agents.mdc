@@ -38,6 +38,7 @@ for a stage, including what to leave out.
 
 | Situation | Skill |
 | --- | --- |
+| A new repository was just created from this template | `onboard-repository` |
 | New to the repository | `orient-repository` |
 | Request is vague | `refine-issue` |
 | Work is too big for one PR | `decompose-work` |

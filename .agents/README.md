@@ -15,7 +15,7 @@ directory holds the machine-readable and reusable parts it refers to.
 | `skills/<name>/SKILL.md` | One procedure per stage, with inputs, boundaries and completion criteria | agents |
 | `policies/` | Permissions, approvals, branching, context management, prohibitions | agents, humans |
 | `contracts/*.schema.json` | JSON Schema for the artefacts' machine-readable metadata | `scripts/task-validate` |
-| `templates/` | The five per-issue artefact templates | `scripts/task-create` |
+| `templates/` | The five per-issue artefact templates, plus `onboarding.yml` | `scripts/task-create`, `scripts/onboard` |
 | `adapters/` | Thin vendor notes, and the source for the generated vendor shims | `scripts/sync-agent-instructions` |
 | `local-bindings.example.yml` | How a developer maps stages to their own tools | humans |
 

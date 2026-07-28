@@ -145,6 +145,8 @@ new_sandbox() {
   cp "$TEMPLATE_ROOT/docs/prd0.md" "$dir/docs/prd0.md"
   cp "$TEMPLATE_ROOT/docs/architecture.md" "$dir/docs/architecture.md"
   cp "$TEMPLATE_ROOT/docs/glossary.md" "$dir/docs/glossary.md"
+  cp "$TEMPLATE_ROOT/docs/vision.md" "$dir/docs/vision.md"
+  cp "$TEMPLATE_ROOT/docs/github-setup.md" "$dir/docs/github-setup.md"
   cp "$TEMPLATE_ROOT/docs/decisions/README.md" "$dir/docs/decisions/README.md"
   printf '# work\n' > "$dir/work/README.md"
 

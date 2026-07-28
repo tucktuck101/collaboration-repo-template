@@ -14,6 +14,25 @@ principles:
   - Silence is not approval.
 
 gates:
+  - id: onboarding-applied
+    question: >-
+      Do we apply these GitHub settings, invitations and branch ruleset to the
+      real repository?
+    before_stage: any issue work — this runs once, at repository creation
+    approver: the human who administers the repository (repository admin)
+    recorded_in: >-
+      onboarding.yml, committed, with completed and completed_at set by
+      ./scripts/onboard --apply; the remaining manual steps in
+      ONBOARDING-REMAINING.md
+    criteria:
+      - the dry-run plan was printed, read in full and confirmed
+      - collaborator invitations were confirmed separately, by handle and
+        permission, because they are outward-facing and hard to un-send
+      - the human was present at the terminal; no unattended or CI run
+      - a ruleset left at enforcement evaluate is deliberate, and flipping it to
+        active is on the remaining-work checklist
+    performed_by: human   # the only stage permitted to change GitHub settings
+
   - id: issue-ready
     question: Is this issue implementable as written?
     before_stage: plan

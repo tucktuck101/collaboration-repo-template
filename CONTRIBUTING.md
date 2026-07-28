@@ -11,6 +11,25 @@ do not, `AGENTS.md` wins and the disagreement is a bug worth an issue.
 ./scripts/doctor        # tells you what is missing and how to fix it
 ```
 
+That is the whole setup for everyone except one person. **The repository owner
+runs onboarding once**, when the repository is new — it writes `onboarding.yml`
+and then configures the local files, the repository settings, the labels, the
+invitations and the branch ruleset:
+
+```bash
+./scripts/onboard --interactive   # or point a model at
+                                  # .agents/skills/onboard-repository/SKILL.md
+./scripts/onboard                 # dry run — the default; prints the plan
+./scripts/onboard --apply
+```
+
+It is a once-per-repository job, not a per-person one, and it refuses to re-run
+once `onboarding.yml` records `completed: true`. If you joined an existing
+repository, `bootstrap` is all you need — you will be asked to accept a
+collaborator invitation, which is the one part nobody can do for you.
+[`docs/github-setup.md`](docs/github-setup.md) is the reference for what
+onboarding does, what it cannot do, and how to do any of it by hand.
+
 Read `AGENTS.md` once, properly. It is the only process document you need to
 know by heart. Then skim `docs/architecture.md` and `docs/prd0.md`.
 

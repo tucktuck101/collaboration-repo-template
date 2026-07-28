@@ -97,6 +97,10 @@ long ad-hoc shell pipelines into a Pull Request in place of them.
 ./scripts/validate-agent-config           # manifest, roles, policies, schemas
 ./scripts/sync-agent-instructions         # regenerate the vendor shims
 ./scripts/check-agent-instructions        # fail if a shim has drifted
+
+./scripts/onboard --interactive           # once, at repository creation: write onboarding.yml
+./scripts/onboard                         # dry run — prints the plan, changes nothing
+./scripts/onboard --apply                 # a human runs this, never an agent (see §13)
 ```
 
 Every script supports `--help`. Quality scripts print an explicit `SKIP` when a
@@ -270,6 +274,10 @@ Universal boundaries for every role:
 - Network access is for documented package registries and documentation. Do not
   send repository contents to an undisclosed third-party service.
 - Never read, print, or copy secrets. Never commit `.env`, keys or tokens.
+- Never change GitHub settings, rulesets, collaborators or permissions. The one
+  exception is repository onboarding, defined in §13 — and there the agent
+  prepares the change while a human runs it. It is not a licence to touch
+  settings at any other time.
 - Never write `.agents/local-bindings.yml` into a commit — it is git-ignored.
 - Stay inside the repository. Do not modify the developer's global config,
   other repositories, or files outside the working tree.
@@ -292,6 +300,19 @@ Full list: `.agents/policies/prohibited-actions.md`. The non-negotiable core:
 8. Do not change acceptance criteria, scope or architecture unilaterally.
 9. Do not add a dependency, telemetry, or a network call without approval.
 10. Do not mix agent-system changes into a product Pull Request.
+
+**Exception — repository onboarding.** There is exactly one, and this is it.
+A human may invoke the `onboard-repository` skill once, at repository creation.
+That stage is the only one whose work changes GitHub settings — and even there,
+**the agent does not perform the change**. It interviews, writes
+`onboarding.yml`, runs the dry run, explains the plan, and hands the human
+`./scripts/onboard --apply` to run themselves. An agent never executes
+`--apply`, `--force` or `--yes`. Onboarding never runs unattended, never in CI,
+and never after it is complete — the script refuses if `onboarding.yml` records
+a completed run, absent `--force`. Item 3 above holds everywhere else,
+including for anyone who has just finished reading this exception. Outside that
+single run, a settings change is a job for a human in the GitHub UI, and the
+honest answer is to say so and stop.
 
 ---
 
@@ -366,6 +387,7 @@ Check it before you claim completion:
 
 | Situation | Skill |
 | --- | --- |
+| A new repository was just created from this template | `onboard-repository` |
 | New to the repository | `orient-repository` |
 | Request is vague | `refine-issue` |
 | Work is too big for one PR | `decompose-work` |

@@ -52,7 +52,7 @@ roles:
     definition: .agents/roles/process-maintainer.yml
     access: write-agent-system
     writes: [AGENTS.md, .agents/**, scripts/**, .github/**]
-    skills: [architecture-decision, retrospective, update-documentation]
+    skills: [architecture-decision, retrospective, update-documentation, onboard-repository]
 
 artifacts:
   # Required per-issue artefacts, in the order they are produced.
@@ -87,8 +87,21 @@ artifacts:
     format: markdown+frontmatter
     produced_by: any
     required: false
+  # Repository-wide, produced once when the template is adopted. Committed, so
+  # what was configured on GitHub is reviewable here rather than remembered.
+  - id: onboarding
+    path: onboarding.yml
+    template: .agents/templates/onboarding.yml
+    schema: .agents/contracts/onboarding.schema.json
+    format: yaml
+    produced_by: human
+    required: false
 
 approval_gates:
+  - id: onboarding-applied
+    before: any work in a repository created from this template
+    approver: human who administers the repository
+    evidence: the human read the dry-run plan and ran ./scripts/onboard --apply themselves
   - id: issue-ready
     before: plan
     approver: human

@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/agent-template/onboarding.schema.json",
+  "title": "Repository onboarding answers",
+  "description": "The recorded answers that turn this template into a configured repository, stored at onboarding.yml and read by ./scripts/onboard. It is committed, so the settings applied to GitHub are reviewable in the diff rather than remembered from a terminal session; it holds no tokens, and it is re-runnable input rather than a one-shot form. The schema validates identifiers, enumerations and switches only — purpose, security contact and project name are prose and are checked for shape, not content.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "artifact",
+    "completed",
+    "repository",
+    "project",
+    "codeowners",
+    "review",
+    "merge",
+    "ruleset",
+    "commands",
+    "security",
+    "license"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "$ref": "#/$defs/schemaVersion" },
+    "artifact": { "const": "onboarding" },
+    "completed": {
+      "type": "boolean",
+      "description": "Set to true by ./scripts/onboard --apply once every phase has run. While true the script refuses to run again without --force."
+    },
+    "completed_at": {
+      "type": ["string", "null"],
+      "format": "date",
+      "description": "ISO date written on completion. Null until then."
+    },
+    "repository": {
+      "type": "object",
+      "required": ["owner", "name", "owner_type", "visibility", "default_branch"],
+      "additionalProperties": false,
+      "properties": {
+        "owner": { "$ref": "#/$defs/handle" },
+        "name": { "$ref": "#/$defs/repositoryName" },
+        "owner_type": {
+          "type": "string",
+          "enum": ["user", "organization"],
+          "description": "Teams and some security features exist only on organisation repositories. The script probes the real owner type and refuses to proceed if it disagrees with this value."
+        },
+        "visibility": { "type": "string", "enum": ["private", "public"] },
+        "default_branch": { "$ref": "#/$defs/branchName" }
+      }
+    },
+    "project": {
+      "type": "object",
+      "required": ["name", "purpose", "stack"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "purpose": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 200,
+          "description": "One line. Seeds the headers of docs/vision.md and docs/prd0.md; a human writes the rest."
+        },
+        "stack": {
+          "type": "string",
+          "enum": ["none", "node", "python", "go", "rust", "other"],
+          "description": "Only decides which command defaults are suggested. The commands block is what is actually written to project.env."
+        }
+      }
+    },
+    "collaborators": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "People invited to the repository. Invitations are outward-facing and awkward to un-send, so ./scripts/onboard confirms this list separately even under --apply.",
+      "items": {
+        "type": "object",
+        "required": ["handle", "permission"],
+        "additionalProperties": false,
+        "properties": {
+          "handle": { "$ref": "#/$defs/handle" },
+          "permission": { "$ref": "#/$defs/permission" }
+        }
+      }
+    },
+    "teams": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Organisation repositories only. Requires the admin:org token scope; without it the step is skipped with the exact 'gh auth refresh' command to fix it.",
+      "items": {
+        "type": "object",
+        "required": ["slug", "permission"],
+        "additionalProperties": false,
+        "properties": {
+          "slug": { "$ref": "#/$defs/teamSlug" },
+          "permission": { "$ref": "#/$defs/permission" }
+        }
+      }
+    },
+    "codeowners": {
+      "type": "object",
+      "required": ["default", "agent_system"],
+      "additionalProperties": false,
+      "description": "Written into .github/CODEOWNERS. GitHub silently ignores a code owner without write access, so the script re-checks these entries against the collaborator list after invitations and warns about any that will not take effect.",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/codeownerList",
+          "description": "Owners of everything not matched by a more specific rule."
+        },
+        "agent_system": {
+          "$ref": "#/$defs/codeownerList",
+          "description": "Owners of AGENTS.md, .agents/, .github/, scripts/, docs/architecture.md and docs/decisions/. Two entries where possible: the agent system is the part worth a second pair of eyes."
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "required": ["required_approvals"],
+      "additionalProperties": false,
+      "properties": {
+        "required_approvals": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "require_code_owner_review": { "type": "boolean" },
+        "dismiss_stale_reviews": { "type": "boolean" },
+        "require_conversation_resolution": { "type": "boolean" },
+        "require_last_push_approval": { "type": "boolean" }
+      }
+    },
+    "merge": {
+      "type": "object",
+      "required": ["strategy"],
+      "additionalProperties": false,
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["squash", "merge", "rebase"],
+          "description": "The chosen strategy is enabled and the other two are disabled, so the merge button offers exactly one option."
+        },
+        "delete_branch_on_merge": { "type": "boolean" },
+        "allow_auto_merge": {
+          "type": "boolean",
+          "const": false,
+          "description": "Deliberately not configurable. A human performs every merge in this template, so auto-merge stays off; changing that is an architecture decision, not a setting."
+        }
+      }
+    },
+    "ruleset": {
+      "type": "object",
+      "required": ["name", "enforcement"],
+      "additionalProperties": false,
+      "description": "The branch ruleset applied to the default branch. Applied last, because a ruleset that lands before the rest of the configuration can lock the owner out of their own repository.",
+      "properties": {
+        "name": { "$ref": "#/$defs/rulesetName" },
+        "enforcement": {
+          "type": "string",
+          "enum": ["active", "evaluate"],
+          "description": "'evaluate' reports what would have been blocked without blocking it. The script says so plainly and tells the human how to flip it to active once they have confirmed they can still open a Pull Request."
+        },
+        "required_status_checks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Left empty on the first run. Check-run names do not exist until a workflow has run, so ./scripts/onboard --phase checks reads the real names from the API afterwards and fills this in."
+        }
+      }
+    },
+    "commands": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Written verbatim into project.env. An empty string means 'this project has no such command', and the matching script prints SKIP with a reason rather than pretending to pass.",
+      "properties": {
+        "format": { "type": "string" },
+        "format_check": { "type": "string" },
+        "lint": { "type": "string" },
+        "typecheck": { "type": "string" },
+        "test": { "type": "string" },
+        "build": { "type": "string" },
+        "security": { "type": "string" }
+      }
+    },
+    "security": {
+      "type": "object",
+      "required": ["contact"],
+      "additionalProperties": false,
+      "properties": {
+        "contact": {
+          "type": "string",
+          "minLength": 3,
+          "description": "How to report a vulnerability privately. Written into SECURITY.md."
+        },
+        "advisory_url": { "$ref": "#/$defs/urlOrEmpty" },
+        "enable_dependabot_alerts": { "type": "boolean" },
+        "enable_secret_scanning": { "type": "boolean" },
+        "enable_push_protection": { "type": "boolean" },
+        "enable_private_vulnerability_reporting": { "type": "boolean" }
+      }
+    },
+    "project_board": {
+      "type": "object",
+      "required": ["create"],
+      "additionalProperties": false,
+      "description": "Optional. Creating a board needs the 'project' token scope; without it the step is skipped and recorded in ONBOARDING-REMAINING.md.",
+      "properties": {
+        "create": { "type": "boolean" },
+        "title": { "type": "string", "maxLength": 100 }
+      }
+    },
+    "license": {
+      "type": "object",
+      "required": ["year", "holder"],
+      "additionalProperties": false,
+      "properties": {
+        "year": { "type": "string", "pattern": "^[0-9]{4}(-[0-9]{4})?$" },
+        "holder": { "type": "string", "minLength": 1, "maxLength": 100 }
+      }
+    }
+  },
+  "$defs": {
+    "schemaVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+    "handle": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$",
+      "description": "A GitHub user or organisation login: up to 39 characters, alphanumerics and single interior hyphens, no leading or trailing hyphen. No leading '@'."
+    },
+    "codeownerRef": {
+      "type": "string",
+      "pattern": "^@[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:/[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?)?$",
+      "description": "A CODEOWNERS entry: '@handle' for a person, '@org/team' for a team. Email owners are valid to GitHub but are not accepted here — they are hard to audit in a diff."
+    },
+    "codeownerList": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/codeownerRef" }
+    },
+    "permission": {
+      "type": "string",
+      "enum": ["pull", "triage", "push", "maintain", "admin"],
+      "description": "'push' is write. Prefer the least permission that lets someone do their job."
+    },
+    "repositoryName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,100}$"
+    },
+    "branchName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$"
+    },
+    "teamSlug": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?$",
+      "description": "The team's URL slug, not its display name."
+    },
+    "rulesetName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$"
+    },
+    "urlOrEmpty": {
+      "type": "string",
+      "pattern": "^$|^https://[^\\s]+$",
+      "description": "An https URL, or an empty string meaning 'not applicable'."
+    }
+  }
+}

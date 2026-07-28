@@ -44,6 +44,7 @@ skills:
   - architecture-decision
   - retrospective
   - update-documentation
+  - onboard-repository   # once, at repository creation; see AGENTS.md section 13
 
 outputs:
   - the changed agent-system files

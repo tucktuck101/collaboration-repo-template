@@ -1,0 +1,1977 @@
+#!/usr/bin/env bash
+#
+# onboard — turn this template into a configured repository.
+#
+# Reads the answers recorded in onboarding.yml and applies them in four phases:
+# local files first (reversible, no network), then repository settings, then
+# labels and people, then the branch ruleset last — because a ruleset applied
+# too early can lock the owner out of their own repository mid-run.
+#
+# A dry run is the default. Nothing is written, locally or over the network,
+# until --apply is passed.
+
+set -Eeuo pipefail
+SCRIPT_NAME="onboard"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/onboard [options]
+
+Applies the answers in onboarding.yml to this repository and to GitHub.
+
+Phases, in this order:
+
+  1. local     CODEOWNERS, SECURITY.md, LICENSE, the issue-template config,
+               the docs/vision.md and docs/prd0.md headers, project.env.
+               No network. Reversible with git checkout.
+  2. repo      Repository settings: Issues on, one merge strategy, delete
+               branch on merge, auto-merge off, Actions token read-only,
+               Actions may not approve Pull Requests, security features.
+  3. people    Every label from docs/github-setup.md section 4, then
+               collaborator invitations and team permissions.
+  4. ruleset   The branch ruleset on the default branch. Applied last.
+
+And, separately, after a workflow has run at least once:
+
+  --phase checks   Reads the check-run names that actually reported on the
+                   default branch, keeps the ones that belong to this
+                   repository's own workflows, records them in onboarding.yml
+                   and adds them to the ruleset as required status checks.
+                   This second run is unavoidable: a check name does not exist
+                   until the check has reported once.
+
+Every step reads the current state first and prints one of:
+
+  ALREADY   already in the desired state; nothing to do
+  CHANGED   the script changed it
+  WOULD     it would be changed by --apply (dry run)
+  SKIP      it did not run, with the reason and how to fix it
+  FAIL      it was attempted and failed
+
+A SKIP is never reported as a pass. Everything the API cannot do, and
+everything skipped in this run, is written to ONBOARDING-REMAINING.md.
+
+Options:
+  --interactive      Interview, then write onboarding.yml from the template
+  --apply            Actually make the changes (default is a dry run)
+  --dry-run          Print the plan and change nothing (the default)
+  --phase <name>     local | repo | people | ruleset | checks | all
+                     (default: all, which is phases 1-4; 'checks' is separate)
+  --config <path>    Answers file (default: onboarding.yml)
+  --yes              Do not ask to confirm collaborator invitations
+  --force            Run again even though onboarding.yml records completion
+  -h, --help         Show this help
+
+Environment:
+  ASSUME_YES=1       Same as --yes
+
+Examples:
+  ./scripts/onboard --interactive          # write the answers
+  ./scripts/onboard                        # read them back and print the plan
+  ./scripts/onboard --apply                # do it, with a human present
+  ./scripts/onboard --phase checks --apply # later, once the workflows have run
+
+Exit status: 0 if nothing failed, 1 otherwise.
+EOF
+}
+
+# --- options -------------------------------------------------------------
+INTERACTIVE=0
+APPLY=0
+PHASE="all"
+CONFIG=""
+FORCE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --interactive) INTERACTIVE=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    --dry-run) APPLY=0; shift ;;
+    --phase)
+      [[ $# -ge 2 ]] || die "--phase needs a value: local, repo, people, ruleset, checks or all"
+      PHASE="$2"; shift 2 ;;
+    --phase=*) PHASE="${1#*=}"; shift ;;
+    --config)
+      [[ $# -ge 2 ]] || die "--config needs a path to an answers file"
+      CONFIG="$2"; shift 2 ;;
+    --config=*) CONFIG="${1#*=}"; shift ;;
+    --yes) ASSUME_YES=1; export ASSUME_YES; shift ;;
+    --force) FORCE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+case "$PHASE" in
+  local|repo|people|ruleset|checks|all) ;;
+  *) die "--phase must be one of: local, repo, people, ruleset, checks, all (got '$PHASE')" ;;
+esac
+
+[[ -n "$CONFIG" ]] || CONFIG="$REPO_ROOT/onboarding.yml"
+SCHEMA="$REPO_ROOT/.agents/contracts/onboarding.schema.json"
+TEMPLATE="$REPO_ROOT/.agents/templates/onboarding.yml"
+REMAINING_FILE="$REPO_ROOT/ONBOARDING-REMAINING.md"
+
+require_python
+
+# --- extra output verbs --------------------------------------------------
+# The repository's shared helpers cover OK / SKIP / WARN / FAIL. Onboarding
+# also needs to distinguish "already true", "I changed it" and "I would".
+already() { printf '%sALREADY%s %s\n' "$C_DIM" "$C_RESET" "$*"; }
+changed() { printf '%sCHANGED%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+would()   { printf '%sWOULD%s   %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+
+# --- bookkeeping ---------------------------------------------------------
+STEP_NAMES=()
+STEP_RESULTS=()
+REMAIN=()
+FAILURES=0
+SKIPS=0
+CHANGES=0
+PLANNED=0
+
+record() { STEP_NAMES+=("$1"); STEP_RESULTS+=("$2"); }
+
+# A step that did not run says so, with a reason and a fix. Never a pass.
+step_skip() {
+  local label="$1"
+  local reason="$2"
+  skip "$reason"
+  record "$label" "SKIP"
+  SKIPS=$((SKIPS + 1))
+  REMAIN+=("- [ ] **$label** — skipped: $reason")
+}
+
+step_fail() {
+  local label="$1"
+  local reason="$2"
+  error "$reason"
+  record "$label" "FAIL"
+  FAILURES=$((FAILURES + 1))
+  REMAIN+=("- [ ] **$label** — failed: $reason")
+}
+
+remaining() { REMAIN+=("$1"); }
+
+# --- reading the answers -------------------------------------------------
+# One reader, the repository's own. Nothing here parses YAML by hand.
+cfg() {
+  local key="$1"
+  local fallback="${2-}"
+  agentkit get "$CONFIG" "$key" --kind yaml --default "$fallback" 2>/dev/null \
+    || printf '%s\n' "$fallback"
+}
+
+cfg_true() { [[ "$(cfg "$1" "$2")" == "true" ]]; }
+
+# Prints one tab-separated record per list entry, for the given member keys.
+# Same shape as the list reader in scripts/check-scope: agentkit emits JSON,
+# Python turns it into lines, Bash does the control flow.
+cfg_records() {
+  local key="$1"
+  shift
+  local json
+  json="$(cfg "$key" "[]")"
+  printf '%s' "$json" | "$(python_bin)" -c '
+import json, sys
+fields = sys.argv[1:]
+try:
+    data = json.loads(sys.stdin.read() or "[]")
+except json.JSONDecodeError:
+    sys.exit(0)
+if not isinstance(data, list):
+    sys.exit(0)
+for item in data:
+    if isinstance(item, dict):
+        print("\t".join(str(item.get(f, "")) for f in fields))
+    elif isinstance(item, str) and len(fields) <= 1:
+        print(item)
+' "$@"
+}
+
+cfg_strings() {
+  local json
+  json="$(cfg "$1" "[]")"
+  printf '%s' "$json" | "$(python_bin)" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "[]")
+except json.JSONDecodeError:
+    sys.exit(0)
+if isinstance(data, list):
+    for item in data:
+        if isinstance(item, str):
+            print(item)
+'
+}
+
+# --- the one gh wrapper --------------------------------------------------
+# Every call to `gh` goes through here so that dry-run suppression, error
+# capture and the ERR-trap workaround exist in exactly one place.
+#
+#   gh_call read  "what it reads"  api /repos/...
+#   gh_call write "what it writes" api -X PUT /repos/...
+#
+# Read-only probes run in dry-run mode too — a plan built on guesses is worse
+# than no plan. Writes never run without --apply.
+#
+# Always returns 0. Inspect GH_RAN, GH_STATUS and GH_OUT afterwards.
+GH_OUT=""
+GH_STATUS=0
+GH_RAN=0
+GH_AVAILABLE=0
+
+gh_call() {
+  local mode="$1"
+  local description="$2"
+  shift 2
+  GH_OUT=""
+  GH_STATUS=0
+  GH_RAN=0
+  if [[ "$mode" == "write" && "$APPLY" -eq 0 ]]; then
+    would "$description"
+    PLANNED=$((PLANNED + 1))
+    return 0
+  fi
+  if [[ "$GH_AVAILABLE" -ne 1 ]]; then
+    GH_STATUS=127
+    return 0
+  fi
+  # bash runs the ERR trap even under `set +e`, so it has to come off and go
+  # back on around a command whose failure we intend to inspect.
+  # stdin is closed: several callers run inside a `while read` loop and gh must
+  # not eat the loop's input.
+  set +e; trap - ERR
+  GH_OUT="$(gh "$@" 2>&1 </dev/null)"
+  GH_STATUS=$?
+  trap 'on_error $LINENO' ERR; set -e
+  GH_RAN=1
+  return 0
+}
+
+# The HTTP status gh reported, if it mentioned one. Used to tell "you may not"
+# (403) from "it is not there" (404) from "that endpoint moved" (410, 404).
+gh_http_code() {
+  printf '%s' "$GH_OUT" | sed -n 's/.*(HTTP \([0-9][0-9][0-9]\)).*/\1/p' | head -1
+}
+
+gh_first_line() { printf '%s' "$GH_OUT" | head -1; }
+
+TOKEN_SCOPES=""
+has_scope() {
+  case ",$TOKEN_SCOPES," in
+    *",$1,"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# --- local file helpers --------------------------------------------------
+# Content arrives on stdin. Compares before writing, so a second run is a
+# no-op and says so. Records its own line in the summary.
+write_file() {
+  local path="$1"
+  local rel
+  local tmp
+  rel="${path#"$REPO_ROOT"/}"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  cat > "$tmp"
+  if [[ -f "$path" ]] && cmp -s "$tmp" "$path"; then
+    rm -f "$tmp"
+    already "$rel matches onboarding.yml"
+    record "local: $rel" "ALREADY"
+    return 0
+  fi
+  if [[ "$APPLY" -eq 0 ]]; then
+    rm -f "$tmp"
+    would "write $rel"
+    PLANNED=$((PLANNED + 1))
+    record "local: $rel" "WOULD"
+    return 0
+  fi
+  mkdir -p "$(dirname "$path")"
+  # mktemp creates 0600, and moving across filesystems carries that mode onto
+  # the target. Preserve the existing mode, or fall back to the usual 0644,
+  # so onboarding does not quietly make CODEOWNERS and LICENSE owner-only.
+  if [[ -f "$path" ]]; then
+    chmod --reference="$path" "$tmp" 2>/dev/null \
+      || chmod "$(stat -f '%Lp' "$path" 2>/dev/null || echo 644)" "$tmp" 2>/dev/null \
+      || chmod 0644 "$tmp"
+  else
+    chmod 0644 "$tmp"
+  fi
+  mv "$tmp" "$path"
+  changed "wrote $rel"
+  CHANGES=$((CHANGES + 1))
+  record "local: $rel" "CHANGED"
+  return 0
+}
+
+# --- summary of the answers ----------------------------------------------
+render_plan_header() {
+  info "Onboarding plan"
+  log "  answers:        ${CONFIG#"$REPO_ROOT"/}"
+  log "  repository:     $OWNER/$REPO ($OWNER_TYPE, $VISIBILITY)"
+  log "  default branch: $DEFAULT_BRANCH"
+  log "  project:        $PROJECT_NAME"
+  log "  phase:          $PHASE"
+  if [[ "$APPLY" -eq 1 ]]; then
+    log "  mode:           APPLY — changes will be made"
+  else
+    log "  mode:           DRY RUN — nothing will be changed (pass --apply to do it)"
+  fi
+}
+
+# =========================================================================
+# --interactive
+# =========================================================================
+# Ten questions at most. Anything readable from the repository or from the
+# API is probed, not asked; the prompt only appears when the probe fails.
+ask() {
+  local varname="$1"
+  local prompt="$2"
+  local fallback="${3-}"
+  local reply=""
+  if [[ ! -t 0 ]]; then
+    die "--interactive needs a terminal. Fill in onboarding.yml by hand instead:
+     cp .agents/templates/onboarding.yml onboarding.yml"
+  fi
+  # A closed stdin must not fire the ERR trap mid-interview; it means the
+  # person walked away, and that deserves a sentence rather than a stack line.
+  if [[ -n "$fallback" ]]; then
+    read -r -p "  $prompt [$fallback]: " reply || die "input ended before the interview did; nothing was written"
+  else
+    read -r -p "  $prompt: " reply || die "input ended before the interview did; nothing was written"
+  fi
+  [[ -n "$reply" ]] || reply="$fallback"
+  # `varname` is always a literal in this script's own call sites.
+  eval "$varname=\$reply"
+}
+
+ask_required() {
+  local varname="$1"
+  local prompt="$2"
+  local fallback="${3-}"
+  local value=""
+  while true; do
+    ask "$varname" "$prompt" "$fallback"
+    eval "value=\$$varname"
+    [[ -n "$value" ]] && break
+    warn "that one is required"
+  done
+}
+
+detect_stack() {
+  if   [[ -f "$REPO_ROOT/package.json" ]];  then printf 'node\n'
+  elif [[ -f "$REPO_ROOT/pyproject.toml" || -f "$REPO_ROOT/requirements.txt" ]]; then printf 'python\n'
+  elif [[ -f "$REPO_ROOT/go.mod" ]];        then printf 'go\n'
+  elif [[ -f "$REPO_ROOT/Cargo.toml" ]];    then printf 'rust\n'
+  else printf 'none\n'; fi
+}
+
+remote_slug() {
+  local url=""
+  in_git_repo || return 1
+  # `|| true` inside the substitution, not outside it: this script runs with
+  # `set -E`, so the ERR trap is inherited by the subshell and a repository
+  # with no 'origin' would otherwise abort the interview.
+  url="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)"
+  [[ -n "$url" ]] || return 1
+  url="${url%.git}"
+  case "$url" in
+    *github.com[:/]*) printf '%s\n' "${url##*github.com}" | sed 's|^[:/]||' ;;
+    *) return 1 ;;
+  esac
+}
+
+run_interview() {
+  info "Onboarding interview"
+  log "Answers go to ${CONFIG#"$REPO_ROOT"/}, which is committed on purpose:"
+  log "it is the reviewable record of what was configured. It holds no tokens."
+  log ""
+
+  if [[ -f "$CONFIG" ]]; then
+    confirm "${CONFIG#"$REPO_ROOT"/} already exists. Overwrite it?" \
+      || die "left ${CONFIG#"$REPO_ROOT"/} alone"
+  fi
+  [[ -f "$TEMPLATE" ]] || die "missing template: $TEMPLATE"
+
+  local slug=""
+  local owner=""
+  local repo=""
+  local repo_default=""
+  slug="$(remote_slug || true)"
+  if [[ -n "$slug" ]]; then
+    owner="${slug%%/*}"
+    repo="${slug##*/}"
+  fi
+  # The directory name is a guess, not a fact, so it becomes a default to
+  # confirm rather than an answer to assume. The remote is a fact.
+  repo_default="$(basename "$REPO_ROOT")"
+
+  # Probe rather than ask, wherever the answer already exists somewhere.
+  local owner_type=""
+  local visibility=""
+  local branch=""
+  if have gh && gh auth status >/dev/null 2>&1; then
+    GH_AVAILABLE=1
+    if [[ -z "$owner" ]]; then
+      gh_call read "the authenticated login" api /user --jq '.login'
+      [[ "$GH_STATUS" -eq 0 ]] && owner="$GH_OUT"
+    fi
+    if [[ -n "$owner" ]]; then
+      gh_call read "the repository" api "/repos/$owner/${repo:-$repo_default}" \
+        --jq '[.owner.type, .visibility, .default_branch] | join(" ")'
+      if [[ "$GH_STATUS" -eq 0 ]]; then
+        [[ -n "$repo" ]] || repo="$repo_default"
+        owner_type="$(printf '%s' "$GH_OUT" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+        [[ "$owner_type" == "organization" ]] || owner_type="user"
+        visibility="$(printf '%s' "$GH_OUT" | cut -d' ' -f2)"
+        branch="$(printf '%s' "$GH_OUT" | cut -d' ' -f3)"
+        ok "read $owner/$repo from the API — not asking about owner type, visibility or default branch"
+      fi
+    fi
+  else
+    skip "GitHub CLI unavailable or not authenticated — asking instead of probing"
+  fi
+
+  log ""
+  [[ -n "$owner" ]] || ask_required owner "Repository owner (user or organisation login)" ""
+  [[ -n "$repo" ]]  || ask_required repo  "Repository name" "$repo_default"
+  if [[ -z "$owner_type" ]]; then
+    ask owner_type "Owner type (user | organization)" "user"
+  fi
+  if [[ -z "$visibility" ]]; then
+    ask visibility "Visibility (private | public)" "private"
+  fi
+  # stderr is discarded: default_base_branch probes for an origin/HEAD that a
+  # freshly created repository does not have yet, and the inherited ERR trap
+  # makes that probe noisy without making it wrong.
+  [[ -n "$branch" ]] || branch="$(default_base_branch 2>/dev/null)"
+  [[ -n "$branch" ]] || branch="main"
+
+  local project_name=""
+  local purpose=""
+  local stack=""
+  local collaborators=""
+  local second=""
+  local approvals=""
+  local contact=""
+  local holder=""
+
+  ask_required project_name "Project name" "$repo"
+  log "  One line, plain language. It seeds docs/vision.md and docs/prd0.md."
+  ask_required purpose "What is this project for?" ""
+  ask stack "Stack (none | node | python | go | rust | other)" "$(detect_stack)"
+  log "  Collaborators are invited with Write. Blank for a solo repository."
+  ask collaborators "Collaborator handles, space separated" ""
+  second="${collaborators%% *}"
+  log "  The second reviewer on AGENTS.md, .agents, .github, scripts and the ADRs."
+  ask second "Second code owner for the agent system" "$second"
+  ask approvals "Required approvals on a Pull Request" "1"
+  ask_required contact "How should someone report a vulnerability privately?" \
+    "$(git -C "$REPO_ROOT" config user.email 2>/dev/null || true)"
+  ask_required holder "Copyright holder for the licence" \
+    "$(git -C "$REPO_ROOT" config user.name 2>/dev/null || printf '%s' "$owner")"
+
+  local year=""
+  year="$(date +%Y)"
+
+  # Rendered from the shipped template so the comments — which explain why each
+  # answer matters — survive into the committed file.
+  local agent_owners=""
+  if [[ -n "$second" && "$second" != "$owner" ]]; then
+    agent_owners="[\"@$owner\", \"@$second\"]"
+  else
+    agent_owners="[\"@$owner\"]"
+  fi
+
+  local tmp=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  awk \
+    -v owner="$owner" -v repo="$repo" -v owner_type="$owner_type" \
+    -v visibility="$visibility" -v branch="$branch" \
+    -v project_name="$project_name" -v purpose="$purpose" -v stack="$stack" \
+    -v collab="$collaborators" -v agent_owners="$agent_owners" \
+    -v approvals="$approvals" -v contact="$contact" \
+    -v year="$year" -v holder="$holder" '
+    function repl(s, from, to,   pos) {
+      while ((pos = index(s, from)) > 0) {
+        s = substr(s, 1, pos - 1) to substr(s, pos + length(from))
+      }
+      return s
+    }
+    function comment(   pos) {
+      pos = index($0, "#")
+      return pos > 0 ? substr($0, pos) : ""
+    }
+    function setline(text,   c) {
+      c = comment()
+      if (c != "") printf "%-34s %s\n", text, c
+      else print text
+    }
+    # `collab` is a space-separated list of handles, and the block is built
+    # here rather than passed in: the awk on macOS rejects a newline inside a
+    # -v value.
+    /^collaborators:$/ {
+      if (collab == "") {
+        print "collaborators: []"
+      } else {
+        print
+        count = split(collab, handles, " ")
+        for (i = 1; i <= count; i++) {
+          printf "  - handle: \"%s\"\n    permission: push\n", handles[i]
+        }
+      }
+      skipping = 1
+      next
+    }
+    skipping && /^[ ]/ { next }
+    { skipping = 0 }
+    /^  owner_type:/     { setline("  owner_type: " owner_type); next }
+    /^  visibility:/     { setline("  visibility: " visibility); next }
+    /^  default_branch:/ { setline("  default_branch: " branch); next }
+    /^  stack:/          { setline("  stack: " stack); next }
+    /^  required_approvals:/ { setline("  required_approvals: " approvals); next }
+    /^  agent_system:/   { print "  agent_system: " agent_owners; next }
+    {
+      line = $0
+      line = repl(line, "<FILL_OWNER_LOGIN>", owner)
+      line = repl(line, "<FILL_REPOSITORY_NAME>", repo)
+      line = repl(line, "<FILL_PROJECT_NAME>", project_name)
+      line = repl(line, "<FILL_ONE_LINE_PURPOSE>", purpose)
+      line = repl(line, "<FILL_SECURITY_CONTACT>", contact)
+      line = repl(line, "<FILL_YEAR>", year)
+      line = repl(line, "<FILL_COPYRIGHT_HOLDER>", holder)
+      print line
+    }
+  ' "$TEMPLATE" > "$tmp"
+
+  mv "$tmp" "$CONFIG"
+  log ""
+  changed "wrote ${CONFIG#"$REPO_ROOT"/}"
+
+  if ! agentkit validate --schema "$SCHEMA" --data "$CONFIG" --kind yaml; then
+    die "the answers did not validate against the contract. Edit
+     ${CONFIG#"$REPO_ROOT"/} by hand and re-run ./scripts/onboard"
+  fi
+  if ! agentkit placeholders "$CONFIG" >/dev/null 2>&1; then
+    warn "${CONFIG#"$REPO_ROOT"/} still contains placeholders. Fill them in before --apply."
+  fi
+
+  log ""
+  log "Next: ./scripts/onboard            # read them back and print the plan"
+  log "Then: ./scripts/onboard --apply    # with a human present"
+}
+
+if [[ "$INTERACTIVE" -eq 1 ]]; then
+  run_interview
+  exit 0
+fi
+
+# =========================================================================
+# preflight
+# =========================================================================
+[[ -f "$CONFIG" ]] || die "no answers file at ${CONFIG#"$REPO_ROOT"/}.
+     Write one:  ./scripts/onboard --interactive
+     Or by hand: cp .agents/templates/onboarding.yml onboarding.yml"
+[[ -f "$SCHEMA" ]] || die "missing contract: $SCHEMA"
+
+# Both of these print their own findings to stderr even under --quiet, which
+# suppresses only the success line. Nothing is attempted until they pass.
+if ! agentkit validate --schema "$SCHEMA" --data "$CONFIG" --kind yaml --quiet; then
+  die "${CONFIG#"$REPO_ROOT"/} does not satisfy .agents/contracts/onboarding.schema.json.
+     Fix the errors above; nothing was changed."
+fi
+
+if ! agentkit placeholders "$CONFIG" --quiet; then
+  die "${CONFIG#"$REPO_ROOT"/} still contains unresolved placeholders.
+     Fill them in, or re-run ./scripts/onboard --interactive."
+fi
+
+OWNER="$(cfg repository.owner)"
+REPO="$(cfg repository.name)"
+OWNER_TYPE="$(cfg repository.owner_type user)"
+VISIBILITY="$(cfg repository.visibility private)"
+DEFAULT_BRANCH="$(cfg repository.default_branch main)"
+PROJECT_NAME="$(cfg project.name)"
+PROJECT_PURPOSE="$(cfg project.purpose)"
+NWO="$OWNER/$REPO"
+
+# A completed onboarding is not re-applied by accident. The guard covers writes
+# only: a dry run against a finished repository is the drift check the
+# documentation promises, so it must always work. --phase checks is the
+# documented second run, so it stays allowed too.
+if [[ "$(cfg completed false)" == "true" && "$APPLY" -eq 1 && "$FORCE" -eq 0 && "$PHASE" == "all" ]]; then
+  die "${CONFIG#"$REPO_ROOT"/} records completed: true (on $(cfg completed_at unknown)).
+     Re-applying every phase is refused. You can still:
+       ./scripts/onboard                        compare the current state (dry run)
+       ./scripts/onboard --apply --phase checks add the required status checks
+       ./scripts/onboard --apply --phase <one>  redo one phase deliberately
+       ./scripts/onboard --apply --force        redo everything, if you mean it"
+fi
+
+render_plan_header
+log ""
+
+info "[preflight]"
+if have gh; then
+  if gh auth status >/dev/null 2>&1; then
+    GH_AVAILABLE=1
+    ok "gh is installed and authenticated"
+  else
+    skip "gh is installed but not authenticated. Run: gh auth login
+     Phases repo, people, ruleset and checks cannot run."
+    remaining "- [ ] **Authenticate the GitHub CLI** — \`gh auth login\`, then re-run \`./scripts/onboard --apply\`."
+  fi
+else
+  skip "gh is not installed — no repository setting can be read or written.
+     Install: https://cli.github.com/  Phase 'local' still runs."
+  remaining "- [ ] **Install the GitHub CLI** — <https://cli.github.com/>, then re-run \`./scripts/onboard --apply\`."
+fi
+
+if [[ "$GH_AVAILABLE" -eq 1 ]]; then
+  # `gh auth status` has printed scopes both quoted and unquoted across
+  # versions; strip both and keep going if the line is absent entirely.
+  TOKEN_SCOPES="$(gh auth status 2>&1 \
+    | sed -n "s/.*[Tt]oken scopes: *//p" \
+    | head -1 | tr -d "' " )"
+  if [[ -n "$TOKEN_SCOPES" ]]; then
+    ok "token scopes: $TOKEN_SCOPES"
+  else
+    warn "could not read the token scopes from 'gh auth status'.
+     Scope-gated steps will be attempted and reported honestly if they fail."
+  fi
+
+  gh_call read "the repository" api "/repos/$NWO" \
+    --jq '[.owner.type, .visibility, .default_branch, (.permissions.admin|tostring)] | join(" ")'
+  if [[ "$GH_STATUS" -ne 0 ]]; then
+    step_fail "preflight: repository" "cannot read /repos/$NWO — $(gh_first_line)"
+    GH_AVAILABLE=0
+  else
+    REAL_OWNER_TYPE="$(printf '%s' "$GH_OUT" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+    REAL_VISIBILITY="$(printf '%s' "$GH_OUT" | cut -d' ' -f2)"
+    REAL_BRANCH="$(printf '%s' "$GH_OUT" | cut -d' ' -f3)"
+    IS_ADMIN="$(printf '%s' "$GH_OUT" | cut -d' ' -f4)"
+    [[ "$REAL_OWNER_TYPE" == "organization" ]] || REAL_OWNER_TYPE="user"
+    if [[ "$REAL_OWNER_TYPE" != "$OWNER_TYPE" ]]; then
+      die "onboarding.yml says repository.owner_type is '$OWNER_TYPE' but $NWO is
+     owned by a $REAL_OWNER_TYPE. Correct the answers file; teams and several
+     security features behave differently and this must not be guessed."
+    fi
+    ok "$NWO exists, owner_type $REAL_OWNER_TYPE, visibility $REAL_VISIBILITY"
+    if [[ "$REAL_VISIBILITY" != "$VISIBILITY" ]]; then
+      warn "visibility on GitHub is '$REAL_VISIBILITY' but onboarding.yml says
+     '$VISIBILITY'. This script never changes visibility — change it in
+     Settings → General, or correct the answers file."
+      remaining "- [ ] **Repository visibility** — GitHub says \`$REAL_VISIBILITY\`, \`onboarding.yml\` says \`$VISIBILITY\`. Reconcile them at <https://github.com/$NWO/settings>."
+    fi
+    if [[ -z "$REAL_BRANCH" ]]; then
+      warn "the API returned no default branch for $NWO (a repository with no
+     commits, or an unexpected response). Keeping '$DEFAULT_BRANCH' from the
+     answers file; the ruleset may target the wrong branch."
+    elif [[ "$REAL_BRANCH" != "$DEFAULT_BRANCH" ]]; then
+      warn "the default branch is '$REAL_BRANCH', not '$DEFAULT_BRANCH'.
+     The ruleset targets the repository's real default branch."
+      DEFAULT_BRANCH="$REAL_BRANCH"
+    fi
+    if [[ "$IS_ADMIN" != "true" ]]; then
+      warn "you do not have admin on $NWO. Settings, rulesets and security
+     features will fail with 403; ask an administrator to run this."
+    fi
+  fi
+fi
+# A preflight that established it could read nothing is not a pass.
+if [[ "$FAILURES" -ne 0 ]]; then
+  :
+elif [[ "$GH_AVAILABLE" -ne 1 ]]; then
+  record "preflight" "SKIP"
+else
+  record "preflight" "OK"
+fi
+
+should_run() { [[ "$PHASE" == "all" || "$PHASE" == "$1" ]]; }
+network_ready() {
+  local label="$1"
+  if [[ "$GH_AVAILABLE" -ne 1 ]]; then
+    step_skip "$label" "no authenticated GitHub CLI — this phase cannot run"
+    return 1
+  fi
+  return 0
+}
+
+# =========================================================================
+# phase 1 — local
+# =========================================================================
+phase_local() {
+  log ""
+  info "[phase 1: local files]"
+
+  # --- CODEOWNERS --------------------------------------------------------
+  local default_owners=""
+  local agent_owners=""
+  local line=""
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && default_owners="$default_owners $line"
+  done < <(cfg_strings codeowners.default)
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && agent_owners="$agent_owners $line"
+  done < <(cfg_strings codeowners.agent_system)
+  default_owners="${default_owners# }"
+  agent_owners="${agent_owners# }"
+
+  write_file "$REPO_ROOT/.github/CODEOWNERS" <<EOF
+# CODEOWNERS — who must review what.
+#
+# Generated by ./scripts/onboard from onboarding.yml. Edit the answers file and
+# re-run, or edit here and keep the two in step.
+#
+# Rules:
+#   * Owners must have write access to the repository, or the rule is ignored
+#     silently — GitHub does not warn you.
+#   * The LAST matching pattern wins, so order matters.
+#   * CODEOWNERS only has teeth when the branch ruleset requires review from
+#     Code Owners.
+
+# ---------------------------------------------------------------------------
+# Default owner for everything not matched below.
+# ---------------------------------------------------------------------------
+*                           $default_owners
+
+# ---------------------------------------------------------------------------
+# The agent system. Changes here alter how every future change is made, so they
+# deserve the most careful review — and their own issue and Pull Request.
+# ---------------------------------------------------------------------------
+/AGENTS.md                  $agent_owners
+/.agents/                   $agent_owners
+/.github/                   $agent_owners
+/scripts/                   $agent_owners
+
+# Generated vendor shims. Never hand-edited; regenerated from .agents/adapters/.
+/CLAUDE.md                  $default_owners
+/GEMINI.md                  $default_owners
+/.cursor/                   $default_owners
+
+# ---------------------------------------------------------------------------
+# Architecture and decisions.
+# ---------------------------------------------------------------------------
+/docs/architecture.md       $agent_owners
+/docs/decisions/            $agent_owners
+
+# ---------------------------------------------------------------------------
+# Security-relevant files.
+# ---------------------------------------------------------------------------
+/SECURITY.md                $agent_owners
+/.github/workflows/         $agent_owners
+EOF
+
+  # --- SECURITY.md -------------------------------------------------------
+  local contact=""
+  local advisory=""
+  contact="$(cfg security.contact)"
+  advisory="$(cfg security.advisory_url "")"
+  [[ -n "$advisory" ]] || advisory="https://github.com/$NWO/security/advisories/new"
+  if [[ -f "$REPO_ROOT/SECURITY.md" ]]; then
+    if grep -q 'PLACEHOLDER' "$REPO_ROOT/SECURITY.md"; then
+      write_file "$REPO_ROOT/SECURITY.md" < <(
+        sed \
+          -e "s|https://github.com/<OWNER-PLACEHOLDER>/<REPO-PLACEHOLDER>/security/advisories/new|$advisory|g" \
+          -e "s|<OWNER-PLACEHOLDER>|$OWNER|g" \
+          -e "s|<REPO-PLACEHOLDER>|$REPO|g" \
+          -e "s|<SECURITY-CONTACT-PLACEHOLDER>|$contact|g" \
+          -e '/^> \*\*Adopters: replace the placeholders/,/^$/d' \
+          "$REPO_ROOT/SECURITY.md"
+      )
+      # The response targets and the supported-versions policy are judgement,
+      # not configuration, so they stay as placeholders and become a checklist
+      # line rather than a guess.
+      if grep -q '`<N>`\|<state your policy>' "$REPO_ROOT/SECURITY.md"; then
+        remaining "- [ ] **Fill in the response targets in \`SECURITY.md\`** — the \`<N>\` working-day figures and the supported-versions policy. \`onboarding.yml\` deliberately does not hold them: they are a commitment to a reporter, not a setting."
+      fi
+    else
+      already "SECURITY.md carries no placeholders"
+      record "local: SECURITY.md" "ALREADY"
+    fi
+  else
+    step_skip "local: SECURITY.md" "SECURITY.md is missing — restore it from the template"
+  fi
+
+  # --- LICENSE -----------------------------------------------------------
+  local year=""
+  local holder=""
+  year="$(cfg license.year)"
+  holder="$(cfg license.holder)"
+  if [[ -f "$REPO_ROOT/LICENSE" ]]; then
+    if grep -q '<YEAR>\|<COPYRIGHT_HOLDER>' "$REPO_ROOT/LICENSE"; then
+      write_file "$REPO_ROOT/LICENSE" < <(
+        sed -e "s|<YEAR>|$year|g" -e "s|<COPYRIGHT_HOLDER>|$holder|g" "$REPO_ROOT/LICENSE"
+      )
+    else
+      already "LICENSE carries no placeholders"
+      record "local: LICENSE" "ALREADY"
+    fi
+  else
+    step_skip "local: LICENSE" "LICENSE is missing — add one before publishing"
+  fi
+
+  # --- issue template config --------------------------------------------
+  local config_yml="$REPO_ROOT/.github/ISSUE_TEMPLATE/config.yml"
+  if [[ -f "$config_yml" ]]; then
+    if grep -q 'github.com/OWNER/REPO' "$config_yml"; then
+      write_file "$config_yml" < <(sed \
+        -e "s|github.com/OWNER/REPO|github.com/$NWO|g" \
+        -e "s|/blob/main/|/blob/$DEFAULT_BRANCH/|g" \
+        "$config_yml")
+      remaining "- [ ] **Discussions link in \`.github/ISSUE_TEMPLATE/config.yml\`** — enable Discussions at <https://github.com/$NWO/settings> or delete that entry. GitHub hides a contact link that points at a disabled feature, so this is easy to miss."
+    else
+      already ".github/ISSUE_TEMPLATE/config.yml carries no placeholders"
+      record "local: issue template config" "ALREADY"
+    fi
+  else
+    step_skip "local: issue template config" "$config_yml is missing"
+  fi
+
+  # --- docs headers ------------------------------------------------------
+  stub_doc "$REPO_ROOT/docs/vision.md" "# Vision — $PROJECT_NAME" \
+    "Replace the rest of this file with your project's vision. It exists so that an agent reading it can tell whether a proposed change is in the spirit of the project."
+  stub_doc "$REPO_ROOT/docs/prd0.md" "# PRD 0 — $PROJECT_NAME" \
+    "Replace the rest of this file with your product requirements. Agents read it at step 3 of the required reading order in AGENTS.md."
+
+  # --- project.env -------------------------------------------------------
+  write_project_env
+}
+
+# Replaces a document's H1 and the adopter blockquote beneath it with a
+# project-specific header, and leaves the body alone. Idempotent: a file whose
+# first line is already the target heading is left untouched.
+stub_doc() {
+  local path="$1"
+  local heading="$2"
+  local note="$3"
+  local rel
+  rel="${path#"$REPO_ROOT"/}"
+  if [[ ! -f "$path" ]]; then
+    step_skip "local: $rel" "$rel is missing — nothing to stub"
+    return 0
+  fi
+  if [[ "$(head -1 "$path")" == "$heading" ]]; then
+    already "$rel already carries the project heading"
+    record "local: $rel" "ALREADY"
+    return 0
+  fi
+  write_file "$path" < <(
+    printf '%s\n\n' "$heading"
+    printf '> %s\n>\n' "$PROJECT_PURPOSE"
+    printf '> %s\n\n' "$note"
+    # Drop the old H1 and the blockquote that followed it; keep everything from
+    # the first real paragraph onwards.
+    awk 'NR == 1 { next }
+         !started && (/^>/ || /^[[:space:]]*$/) { next }
+         { started = 1; print }' "$path"
+  )
+}
+
+write_project_env() {
+  local marker="# project.env — generated by ./scripts/onboard from onboarding.yml."
+  local target="$REPO_ROOT/project.env"
+  if [[ -f "$target" ]] && ! grep -qF "$marker" "$target"; then
+    step_skip "local: project.env" "project.env exists and was not written by this script.
+     Refusing to overwrite hand-written project configuration. Compare it with
+     the commands block in ${CONFIG#"$REPO_ROOT"/} yourself."
+    return 0
+  fi
+  write_file "$target" < <(
+    printf '%s\n' "$marker"
+    cat <<'EOF'
+#
+# An empty command means "this project has no such command". The matching
+# script then prints SKIP with a reason rather than pretending to pass — see
+# project.env.example for what each one is used for.
+#
+# Values are evaluated by the shell, so they may contain arguments and pipes.
+# Each must exit non-zero on failure, or the check is meaningless.
+EOF
+    printf '\n'
+    env_line FORMAT_CMD       commands.format       "./scripts/format"
+    env_line FORMAT_CHECK_CMD commands.format_check "./scripts/format --check and ./scripts/check"
+    env_line LINT_CMD         commands.lint         "./scripts/lint"
+    env_line TYPECHECK_CMD    commands.typecheck    "./scripts/typecheck"
+    env_line TEST_CMD         commands.test         "./scripts/test"
+    env_line BUILD_CMD        commands.build        "./scripts/build"
+    env_line SECURITY_CMD     commands.security     ".github/workflows/security.yml"
+  )
+}
+
+# Prints one project.env assignment, or a commented placeholder that says which
+# script will report SKIP without it.
+env_line() {
+  local name="$1"
+  local key="$2"
+  local user="$3"
+  local value=""
+  value="$(cfg "$key" "")"
+  if [[ -z "$value" ]]; then
+    printf '%-26s # not configured — %s reports SKIP\n' "# $name=\"\"" "$user"
+  else
+    printf '%s="%s"\n' "$name" "$value"
+  fi
+}
+
+# =========================================================================
+# phase 2 — repository settings
+# =========================================================================
+phase_repo() {
+  log ""
+  info "[phase 2: repository settings]"
+  network_ready "phase 2: repository settings" || return 0
+
+  local strategy=""
+  strategy="$(cfg merge.strategy squash)"
+  local squash=false merge_commit=false rebase=false
+  case "$strategy" in
+    squash) squash=true ;;
+    merge)  merge_commit=true ;;
+    rebase) rebase=true ;;
+  esac
+  local delete_branch="false"
+  cfg_true merge.delete_branch_on_merge true && delete_branch="true"
+
+  # One PATCH for the plain settings. Confident: these fields have been on
+  # PATCH /repos/{owner}/{repo} for years.
+  # allow_auto_merge is pinned false on purpose — a human performs every merge.
+  local body=""
+  body="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  cat > "$body" <<EOF
+{
+  "has_issues": true,
+  "allow_squash_merge": $squash,
+  "allow_merge_commit": $merge_commit,
+  "allow_rebase_merge": $rebase,
+  "delete_branch_on_merge": $delete_branch,
+  "allow_auto_merge": false
+}
+EOF
+
+  gh_call read "current repository settings" api "/repos/$NWO" \
+    --jq '[(.has_issues|tostring),(.allow_squash_merge|tostring),(.allow_merge_commit|tostring),(.allow_rebase_merge|tostring),(.delete_branch_on_merge|tostring),(.allow_auto_merge|tostring)]|join(",")'
+  local want="true,$squash,$merge_commit,$rebase,$delete_branch,false"
+  if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == "$want" ]]; then
+    already "Issues on, $strategy only, delete-branch=$delete_branch, auto-merge off"
+    record "repo: settings" "ALREADY"
+  else
+    gh_call write "set Issues on, $strategy as the only merge strategy, delete-branch=$delete_branch, auto-merge off" \
+      api -X PATCH "/repos/$NWO" --input "$body"
+    if [[ "$GH_RAN" -eq 0 ]]; then
+      record "repo: settings" "WOULD"
+    elif [[ "$GH_STATUS" -eq 0 ]]; then
+      changed "repository settings updated"
+      CHANGES=$((CHANGES + 1))
+      record "repo: settings" "CHANGED"
+    else
+      step_fail "repo: settings" "PATCH /repos/$NWO failed — $(gh_first_line)"
+    fi
+  fi
+  rm -f "$body"
+
+  # Actions: the default workflow token stays read-only and Actions may not
+  # approve Pull Requests. Confident: this endpoint is documented and stable.
+  gh_call read "Actions workflow permissions" api "/repos/$NWO/actions/permissions/workflow" \
+    --jq '[.default_workflow_permissions,(.can_approve_pull_request_reviews|tostring)]|join(",")'
+  if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == "read,false" ]]; then
+    already "Actions token is read-only and cannot approve Pull Requests"
+    record "repo: actions permissions" "ALREADY"
+  elif [[ "$GH_STATUS" -ne 0 && "$GH_RAN" -eq 1 ]]; then
+    step_skip "repo: actions permissions" "cannot read Actions permissions — $(gh_first_line).
+     Set them by hand: https://github.com/$NWO/settings/actions"
+  else
+    gh_call write "set the Actions token read-only and forbid Actions approving Pull Requests" \
+      api -X PUT "/repos/$NWO/actions/permissions/workflow" \
+      -f default_workflow_permissions=read -F can_approve_pull_request_reviews=false
+    if [[ "$GH_RAN" -eq 0 ]]; then
+      record "repo: actions permissions" "WOULD"
+    elif [[ "$GH_STATUS" -eq 0 ]]; then
+      changed "Actions token is now read-only and cannot approve Pull Requests"
+      CHANGES=$((CHANGES + 1))
+      record "repo: actions permissions" "CHANGED"
+    else
+      step_fail "repo: actions permissions" "PUT actions/permissions/workflow failed — $(gh_first_line)"
+    fi
+  fi
+
+  phase_repo_security
+}
+
+phase_repo_security() {
+  # Dependabot alerts. PUT/GET /repos/{o}/{r}/vulnerability-alerts answers 204
+  # when enabled and 404 when not, so a non-zero read here means "off", not
+  # "broken" — hence no failure path on the read.
+  if cfg_true security.enable_dependabot_alerts true; then
+    gh_call read "Dependabot alert status" api "/repos/$NWO/vulnerability-alerts" --silent
+    if [[ "$GH_RAN" -eq 1 && "$GH_STATUS" -eq 0 ]]; then
+      already "Dependabot alerts are on"
+      record "repo: dependabot alerts" "ALREADY"
+    else
+      gh_call write "enable Dependabot alerts" api -X PUT "/repos/$NWO/vulnerability-alerts" --silent
+      if [[ "$GH_RAN" -eq 0 ]]; then
+        record "repo: dependabot alerts" "WOULD"
+      elif [[ "$GH_STATUS" -eq 0 ]]; then
+        changed "Dependabot alerts enabled"
+        CHANGES=$((CHANGES + 1))
+        record "repo: dependabot alerts" "CHANGED"
+      else
+        step_skip "repo: dependabot alerts" "could not enable Dependabot alerts — $(gh_first_line).
+     Enable it here: https://github.com/$NWO/settings/security_analysis"
+      fi
+    fi
+  else
+    skip "Dependabot alerts not requested in ${CONFIG#"$REPO_ROOT"/}"
+  fi
+
+  # Secret scanning and push protection. On a private repository these are
+  # gated behind GitHub Advanced Security, and the API answers 403 or 422. That
+  # is a SKIP with a reason, never a failure and never a silent pass.
+  if cfg_true security.enable_secret_scanning true; then
+    local push_protection="disabled"
+    cfg_true security.enable_push_protection true && push_protection="enabled"
+    local body=""
+    body="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+    cat > "$body" <<EOF
+{
+  "security_and_analysis": {
+    "secret_scanning": { "status": "enabled" },
+    "secret_scanning_push_protection": { "status": "$push_protection" }
+  }
+}
+EOF
+    gh_call read "secret scanning status" api "/repos/$NWO" \
+      --jq '[(.security_and_analysis.secret_scanning.status // "unknown"),(.security_and_analysis.secret_scanning_push_protection.status // "unknown")]|join(",")'
+    if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == "enabled,$push_protection" ]]; then
+      already "secret scanning on, push protection $push_protection"
+      record "repo: secret scanning" "ALREADY"
+    else
+      gh_call write "enable secret scanning, push protection $push_protection" \
+        api -X PATCH "/repos/$NWO" --input "$body"
+      if [[ "$GH_RAN" -eq 0 ]]; then
+        record "repo: secret scanning" "WOULD"
+      elif [[ "$GH_STATUS" -eq 0 ]]; then
+        changed "secret scanning enabled, push protection $push_protection"
+        CHANGES=$((CHANGES + 1))
+        record "repo: secret scanning" "CHANGED"
+      else
+        local code=""
+        code="$(gh_http_code)"
+        if [[ "$code" == "403" || "$code" == "422" ]]; then
+          step_skip "repo: secret scanning" "needs GitHub Advanced Security on a $VISIBILITY repository (HTTP $code).
+     Free on public repositories; on private ones see
+     https://docs.github.com/code-security/secret-scanning"
+        else
+          step_skip "repo: secret scanning" "could not enable secret scanning — $(gh_first_line).
+     https://github.com/$NWO/settings/security_analysis"
+        fi
+      fi
+    fi
+    rm -f "$body"
+  else
+    skip "secret scanning not requested in ${CONFIG#"$REPO_ROOT"/}"
+  fi
+
+  # Private vulnerability reporting. PUT /repos/{o}/{r}/private-vulnerability-
+  # reporting is comparatively recent; if it has moved, this records a SKIP
+  # with the settings link rather than failing the run.
+  if cfg_true security.enable_private_vulnerability_reporting true; then
+    gh_call read "private vulnerability reporting status" \
+      api "/repos/$NWO/private-vulnerability-reporting" --jq '.enabled|tostring'
+    if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == "true" ]]; then
+      already "private vulnerability reporting is on"
+      record "repo: private reporting" "ALREADY"
+    else
+      gh_call write "enable private vulnerability reporting" \
+        api -X PUT "/repos/$NWO/private-vulnerability-reporting" --silent
+      if [[ "$GH_RAN" -eq 0 ]]; then
+        record "repo: private reporting" "WOULD"
+      elif [[ "$GH_STATUS" -eq 0 ]]; then
+        changed "private vulnerability reporting enabled"
+        CHANGES=$((CHANGES + 1))
+        record "repo: private reporting" "CHANGED"
+      else
+        step_skip "repo: private reporting" "could not enable private vulnerability reporting — $(gh_first_line).
+     Turn it on here: https://github.com/$NWO/settings/security_analysis
+     It is the intake path named in SECURITY.md, so do not leave it off."
+      fi
+    fi
+  else
+    skip "private vulnerability reporting not requested in ${CONFIG#"$REPO_ROOT"/}"
+  fi
+}
+
+# =========================================================================
+# phase 3 — labels, collaborators, teams
+# =========================================================================
+# The list below is docs/github-setup.md section 4, verbatim: same names, same
+# colours, same descriptions. If you change one, change both — they are checked
+# against each other by eye, not by a script.
+labels_table() {
+  cat <<'EOF'
+type:feature|1D76DB|New user-visible value
+type:defect|D73A4A|Behaves differently from what was agreed
+type:research|5319E7|Investigate and recommend
+type:architecture|0E8A16|Cross-cutting decision; needs an ADR
+type:agent-system|FBCA04|Skills, scripts, instructions, workflows
+status:triage|EDEDED|Not yet implementable
+status:ready|C2E0C6|Ready to plan
+status:planning|BFD4F2|Plan in progress
+status:building|1D76DB|Build in progress
+status:verification|5319E7|Awaiting independent verification
+status:blocked|B60205|Blocked; needs a human decision
+risk:low|C2E0C6|
+risk:medium|FBCA04|
+risk:high|B60205|
+area:agent-system|FEF2C0|
+area:github-config|FEF2C0|
+area:scripts|FEF2C0|
+area:documentation|0075CA|
+area:architecture|0E8A16|
+area:tests|BFDADC|
+area:dependencies|0366D6|
+area:security-sensitive|B60205|
+area:work-artifacts|EDEDED|
+EOF
+}
+
+phase_people() {
+  log ""
+  info "[phase 3: labels, collaborators and teams]"
+  network_ready "phase 3: labels, collaborators and teams" || return 0
+
+  local created=0
+  local updated=0
+  local unchanged=0
+  local failed=0
+  local planned=0
+  local line=""
+  local name=""
+  local colour=""
+  local description=""
+
+  local want=""
+  while IFS='|' read -r name colour description; do
+    [[ -n "$name" ]] || continue
+    # GitHub normalises label colours to lower case, so compare that way.
+    want="$(printf '%s' "$colour" | tr '[:upper:]' '[:lower:]')|$description"
+    gh_call read "label $name" api "/repos/$NWO/labels/$name" \
+      --jq '[.color,(.description // "")]|join("|")'
+    if [[ "$GH_STATUS" -eq 0 ]]; then
+      if [[ "$GH_OUT" == "$want" ]]; then
+        unchanged=$((unchanged + 1))
+        continue
+      fi
+      gh_call write "update label $name" api -X PATCH "/repos/$NWO/labels/$name" \
+        -f color="$colour" -f description="$description" --silent
+      if [[ "$GH_RAN" -eq 0 ]]; then planned=$((planned + 1))
+      elif [[ "$GH_STATUS" -eq 0 ]]; then updated=$((updated + 1))
+      else failed=$((failed + 1)); warn "label $name: $(gh_first_line)"; fi
+    else
+      gh_call write "create label $name ($colour)" api -X POST "/repos/$NWO/labels" \
+        -f name="$name" -f color="$colour" -f description="$description" --silent
+      if [[ "$GH_RAN" -eq 0 ]]; then planned=$((planned + 1))
+      elif [[ "$GH_STATUS" -eq 0 ]]; then created=$((created + 1))
+      else failed=$((failed + 1)); warn "label $name: $(gh_first_line)"; fi
+    fi
+  done < <(labels_table)
+
+  if [[ "$failed" -gt 0 ]]; then
+    step_fail "people: labels" "$failed label(s) could not be written; see the warnings above"
+  elif [[ "$planned" -gt 0 ]]; then
+    log "  $planned label(s) would be created or updated, $unchanged already correct"
+    record "people: labels" "WOULD"
+  elif [[ $((created + updated)) -gt 0 ]]; then
+    changed "$created label(s) created, $updated updated, $unchanged already correct"
+    CHANGES=$((CHANGES + created + updated))
+    record "people: labels" "CHANGED"
+  else
+    already "all $unchanged labels already match docs/github-setup.md section 4"
+    record "people: labels" "ALREADY"
+  fi
+
+  phase_people_collaborators
+  phase_people_teams
+  phase_project_board
+  codeowners_write_access_check
+}
+
+# Maps the permission recorded in onboarding.yml to the word the collaborator
+# permission endpoint reports back.
+api_permission_word() {
+  case "$1" in
+    push) printf 'write\n' ;;
+    pull) printf 'read\n' ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+INVITED_HANDLES=""
+
+phase_people_collaborators() {
+  local handles=()
+  local perms=()
+  local handle=""
+  local permission=""
+  while IFS="$(printf '\t')" read -r handle permission; do
+    [[ -n "$handle" ]] || continue
+    handles+=("$handle")
+    perms+=("$permission")
+  done < <(cfg_records collaborators handle permission)
+
+  if [[ "${#handles[@]}" -eq 0 ]]; then
+    skip "no collaborators listed — solo repository"
+    record "people: collaborators" "SKIP/none"
+    return 0
+  fi
+
+  # Invitations are outward-facing and awkward to un-send, so they get their
+  # own confirmation even under --apply.
+  local index=0
+  log ""
+  log "  Invitations to send:"
+  while [[ "$index" -lt "${#handles[@]}" ]]; do
+    printf '    @%s as %s\n' "${handles[$index]}" "${perms[$index]}"
+    index=$((index + 1))
+  done
+  if [[ "$APPLY" -eq 1 ]]; then
+    # confirm() dies in a non-interactive shell. Aborting here would leave the
+    # run half-applied with no remainder file and no summary, so decline
+    # instead: nobody is invited, and the run continues and reports.
+    if [[ ! -t 0 && -z "${ASSUME_YES:-}" ]]; then
+      step_skip "people: collaborators" "invitations need a human at the terminal.
+     Nobody was invited. Re-run with --apply from a terminal, or pass --yes."
+      remaining "- [ ] **Invite the collaborators** — re-run \`./scripts/onboard --apply --phase people\` from a terminal, or with \`--yes\`."
+      return 0
+    fi
+    if ! confirm "  Send ${#handles[@]} invitation(s) to $NWO?"; then
+      step_skip "people: collaborators" "invitations declined at the prompt.
+     Re-run with --apply (and --yes to skip this question) when you are ready."
+      return 0
+    fi
+  fi
+
+  local created=0
+  local unchanged=0
+  local pending=0
+  local failed=0
+  local planned=0
+  local want=""
+  index=0
+  while [[ "$index" -lt "${#handles[@]}" ]]; do
+    handle="${handles[$index]}"
+    permission="${perms[$index]}"
+    index=$((index + 1))
+    want="$(api_permission_word "$permission")"
+    gh_call read "the permission @$handle already has" \
+      api "/repos/$NWO/collaborators/$handle/permission" --jq '.permission'
+    if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == "$want" ]]; then
+      unchanged=$((unchanged + 1))
+      already "@$handle already has $permission"
+      continue
+    fi
+    gh_call read "pending invitations" api "/repos/$NWO/invitations" --paginate \
+      --jq ".[] | select(.invitee.login == \"$handle\") | .permissions"
+    if [[ "$GH_STATUS" -eq 0 && -n "$GH_OUT" ]]; then
+      pending=$((pending + 1))
+      already "@$handle has an invitation waiting to be accepted"
+      remaining "- [ ] **@$handle must accept the invitation** to $NWO. Until they do, they cannot review and any CODEOWNERS rule naming them is ignored."
+      continue
+    fi
+    gh_call write "invite @$handle as $permission" \
+      api -X PUT "/repos/$NWO/collaborators/$handle" -f permission="$permission" --silent
+    if [[ "$GH_RAN" -eq 0 ]]; then
+      planned=$((planned + 1))
+    elif [[ "$GH_STATUS" -eq 0 ]]; then
+      created=$((created + 1))
+      changed "invited @$handle as $permission"
+      CHANGES=$((CHANGES + 1))
+      INVITED_HANDLES="$INVITED_HANDLES $handle"
+      remaining "- [ ] **@$handle must accept the invitation** to $NWO. Until they do, they cannot review and any CODEOWNERS rule naming them is ignored."
+    else
+      failed=$((failed + 1))
+      warn "@$handle: $(gh_first_line)"
+    fi
+  done
+
+  if [[ "$failed" -gt 0 ]]; then
+    step_fail "people: collaborators" "$failed invitation(s) failed; see the warnings above"
+  elif [[ "$planned" -gt 0 ]]; then
+    record "people: collaborators" "WOULD"
+  elif [[ "$created" -gt 0 ]]; then
+    record "people: collaborators" "CHANGED"
+  else
+    record "people: collaborators" "ALREADY"
+  fi
+}
+
+phase_people_teams() {
+  local slugs=()
+  local perms=()
+  local slug=""
+  local permission=""
+  while IFS="$(printf '\t')" read -r slug permission; do
+    [[ -n "$slug" ]] || continue
+    slugs+=("$slug")
+    perms+=("$permission")
+  done < <(cfg_records teams slug permission)
+
+  if [[ "${#slugs[@]}" -eq 0 ]]; then
+    skip "no teams listed"
+    record "people: teams" "SKIP/none"
+    return 0
+  fi
+  if [[ "$OWNER_TYPE" != "organization" ]]; then
+    step_skip "people: teams" "teams exist only on organisation repositories, and $OWNER is a user.
+     Remove the teams block from ${CONFIG#"$REPO_ROOT"/}."
+    return 0
+  fi
+  if [[ -n "$TOKEN_SCOPES" ]] && ! has_scope "admin:org"; then
+    step_skip "people: teams" "the token has no admin:org scope.
+     Fix it with: gh auth refresh -s admin:org"
+    return 0
+  fi
+
+  local changed_count=0
+  local unchanged=0
+  local failed=0
+  local planned=0
+  local index=0
+  while [[ "$index" -lt "${#slugs[@]}" ]]; do
+    slug="${slugs[$index]}"
+    permission="${perms[$index]}"
+    index=$((index + 1))
+    gh_call read "team $slug access" api "/orgs/$OWNER/teams/$slug/repos/$NWO" \
+      --jq '[.permissions | to_entries[] | select(.value) | .key] | join(",")'
+    if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == *"$(api_permission_word "$permission")"* ]]; then
+      unchanged=$((unchanged + 1))
+      already "@$OWNER/$slug already has $permission"
+      continue
+    fi
+    gh_call write "give @$OWNER/$slug $permission on $NWO" \
+      api -X PUT "/orgs/$OWNER/teams/$slug/repos/$NWO" -f permission="$permission" --silent
+    if [[ "$GH_RAN" -eq 0 ]]; then planned=$((planned + 1))
+    elif [[ "$GH_STATUS" -eq 0 ]]; then
+      changed_count=$((changed_count + 1))
+      changed "@$OWNER/$slug now has $permission"
+      CHANGES=$((CHANGES + 1))
+    else
+      failed=$((failed + 1))
+      warn "@$OWNER/$slug: $(gh_first_line)"
+    fi
+  done
+
+  if [[ "$failed" -gt 0 ]]; then
+    step_fail "people: teams" "$failed team assignment(s) failed; see the warnings above"
+  elif [[ "$planned" -gt 0 ]]; then record "people: teams" "WOULD"
+  elif [[ "$changed_count" -gt 0 ]]; then record "people: teams" "CHANGED"
+  else record "people: teams" "ALREADY"; fi
+}
+
+phase_project_board() {
+  cfg_true project_board.create false || return 0
+  local title=""
+  title="$(cfg project_board.title "$PROJECT_NAME")"
+  # An empty string is a value, so the cfg default never fires for it.
+  [[ -n "$title" ]] || title="$PROJECT_NAME"
+  if [[ -n "$TOKEN_SCOPES" ]] && ! has_scope "project"; then
+    step_skip "people: project board" "the token has no 'project' scope.
+     Fix it with: gh auth refresh -s project"
+    return 0
+  fi
+  # `gh project` speaks the Projects v2 GraphQL API for us; hand-rolling that
+  # here would be guesswork. If the subcommand is missing or the call fails,
+  # the board becomes a line in ONBOARDING-REMAINING.md.
+  gh_call read "existing project boards" project list --owner "$OWNER" --format json
+  if [[ "$GH_STATUS" -eq 0 ]] && printf '%s' "$GH_OUT" | grep -qF "\"title\":\"$title\""; then
+    already "a project board titled '$title' already exists"
+    record "people: project board" "ALREADY"
+    return 0
+  fi
+  gh_call write "create the project board '$title'" project create --owner "$OWNER" --title "$title"
+  if [[ "$GH_RAN" -eq 0 ]]; then
+    record "people: project board" "WOULD"
+  elif [[ "$GH_STATUS" -eq 0 ]]; then
+    changed "created the project board '$title'"
+    CHANGES=$((CHANGES + 1))
+    record "people: project board" "CHANGED"
+    remaining "- [ ] **Give the board its columns** — Triage, Ready, Planning, Building, Verification, Review, Done, mapped to the \`status:*\` labels. See docs/github-setup.md section 12."
+  else
+    step_skip "people: project board" "could not create the board — $(gh_first_line).
+     Create it by hand: https://github.com/$OWNER?tab=projects"
+  fi
+}
+
+# GitHub silently ignores a code owner without write access — no error, the
+# rule simply never fires. So check, and say so.
+codeowners_write_access_check() {
+  local refs=""
+  local ref=""
+  local handle=""
+  local unverified=""
+  local probed=0
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] && refs="$refs $ref"
+  done < <(cfg_strings codeowners.default; cfg_strings codeowners.agent_system)
+
+  for ref in $refs; do
+    case "$ref" in
+      */*) continue ;;  # a team; its access was handled above
+    esac
+    handle="${ref#@}"
+    [[ "$handle" == "$OWNER" ]] && continue
+    probed=$((probed + 1))
+    case " $INVITED_HANDLES " in *" $handle "*) unverified="$unverified $handle"; continue ;; esac
+    gh_call read "write access for @$handle" \
+      api "/repos/$NWO/collaborators/$handle/permission" --jq '.permission'
+    if [[ "$GH_STATUS" -ne 0 ]]; then
+      unverified="$unverified $handle"
+    else
+      case "$GH_OUT" in
+        write|maintain|admin) ;;
+        *) unverified="$unverified $handle" ;;
+      esac
+    fi
+  done
+
+  # Asserting "everyone has access" after examining nobody is the sort of empty
+  # pass this repository forbids elsewhere.
+  if [[ "$probed" -eq 0 ]]; then
+    skip "no code owners other than @$OWNER to check"
+    record "people: codeowners re-check" "SKIP/none"
+    return 0
+  fi
+  if [[ -z "$unverified" ]]; then
+    ok "every code owner has write access"
+    record "people: codeowners re-check" "OK"
+    return 0
+  fi
+  warn "these code owners do not yet have write access:$unverified
+     GitHub ignores such a rule silently — the review is simply never
+     requested. It resolves itself once they accept their invitation."
+  record "people: codeowners re-check" "WARN"
+  remaining "- [ ] **Confirm the code owners have write access** —$unverified. A code owner without write access is ignored by GitHub with no error at all. Check <https://github.com/$NWO/settings/access> after the invitations are accepted."
+}
+
+# =========================================================================
+# phase 4 — the branch ruleset
+# =========================================================================
+ruleset_signature_jq() {
+  cat <<'EOF'
+[
+  .enforcement,
+  ([.rules[]?.type] | sort | join(",")),
+  ([.rules[]? | select(.type == "pull_request") | .parameters |
+     "\(.required_approving_review_count)/\(.dismiss_stale_reviews_on_push)/\(.require_code_owner_review)/\(.require_last_push_approval)/\(.required_review_thread_resolution)"] | join("")),
+  ([.rules[]? | select(.type == "required_status_checks") | .parameters.required_status_checks[]? | .context] | sort | join(","))
+] | join("|")
+EOF
+}
+
+RULESET_CHECKS=()
+
+ruleset_payload() {
+  local name="$1"
+  local enforcement="$2"
+  local approvals="$3"
+  local dismiss="$4"
+  local codeowner="$5"
+  local last_push="$6"
+  local conversation="$7"
+  local checks_rule=""
+
+  if [[ "${#RULESET_CHECKS[@]}" -gt 0 ]]; then
+    local contexts=""
+    local index=0
+    while [[ "$index" -lt "${#RULESET_CHECKS[@]}" ]]; do
+      [[ -n "$contexts" ]] && contexts="$contexts, "
+      contexts="$contexts{\"context\": \"${RULESET_CHECKS[$index]}\"}"
+      index=$((index + 1))
+    done
+    checks_rule=",
+    {
+      \"type\": \"required_status_checks\",
+      \"parameters\": {
+        \"strict_required_status_checks_policy\": true,
+        \"required_status_checks\": [$contexts]
+      }
+    }"
+  fi
+
+  # Deliberately no allowed_merge_methods here: the merge strategy is set on
+  # the repository in phase 2, and the ruleset field is newer than the rest of
+  # this payload. Bypass list stays empty — see docs/github-setup.md section 5.
+  cat <<EOF
+{
+  "name": "$name",
+  "target": "branch",
+  "enforcement": "$enforcement",
+  "bypass_actors": [],
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": $approvals,
+        "dismiss_stale_reviews_on_push": $dismiss,
+        "require_code_owner_review": $codeowner,
+        "require_last_push_approval": $last_push,
+        "required_review_thread_resolution": $conversation
+      }
+    }$checks_rule
+  ]
+}
+EOF
+}
+
+RULESET_ID=""
+
+find_ruleset_id() {
+  local name="$1"
+  RULESET_ID=""
+  gh_call read "existing rulesets" api "/repos/$NWO/rulesets" --paginate \
+    --jq ".[] | select(.name == \"$name\") | .id"
+  # Always succeed and let the caller inspect GH_STATUS, matching the gh_call
+  # contract: returning non-zero from a bare call would fire the ERR trap and
+  # turn a 404 into an "unexpected failure" abort.
+  if [[ "$GH_STATUS" -eq 0 ]]; then
+    RULESET_ID="$(printf '%s' "$GH_OUT" | head -1)"
+  fi
+  return 0
+}
+
+phase_ruleset() {
+  log ""
+  info "[phase 4: branch ruleset]"
+  network_ready "phase 4: branch ruleset" || return 0
+
+  local name=""
+  local enforcement=""
+  local approvals=""
+  name="$(cfg ruleset.name protect-main)"
+  enforcement="$(cfg ruleset.enforcement active)"
+  approvals="$(cfg review.required_approvals 1)"
+  local dismiss=false codeowner=false last_push=false conversation=false
+  cfg_true review.dismiss_stale_reviews true && dismiss=true
+  cfg_true review.require_code_owner_review true && codeowner=true
+  cfg_true review.require_last_push_approval true && last_push=true
+  cfg_true review.require_conversation_resolution true && conversation=true
+
+  RULESET_CHECKS=()
+  local check=""
+  while IFS= read -r check; do
+    [[ -n "$check" ]] && RULESET_CHECKS+=("$check")
+  done < <(cfg_strings ruleset.required_status_checks)
+
+  local body=""
+  body="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  ruleset_payload "$name" "$enforcement" "$approvals" "$dismiss" "$codeowner" \
+    "$last_push" "$conversation" > "$body"
+
+  local want=""
+  local checks_sig=""
+  if [[ "${#RULESET_CHECKS[@]}" -gt 0 ]]; then
+    checks_sig="$(printf '%s\n' "${RULESET_CHECKS[@]}" | sort | tr '\n' ',' | sed 's/,$//')"
+  fi
+  local types="deletion,non_fast_forward,pull_request"
+  [[ -n "$checks_sig" ]] && types="deletion,non_fast_forward,pull_request,required_status_checks"
+  types="$(printf '%s' "$types" | tr ',' '\n' | sort | tr '\n' ',' | sed 's/,$//')"
+  want="$enforcement|$types|$approvals/$dismiss/$codeowner/$last_push/$conversation|$checks_sig"
+
+  find_ruleset_id "$name"
+  if [[ -n "$RULESET_ID" ]]; then
+    gh_call read "the current $name ruleset" api "/repos/$NWO/rulesets/$RULESET_ID" \
+      --jq "$(ruleset_signature_jq)"
+    if [[ "$GH_STATUS" -eq 0 && "$GH_OUT" == "$want" ]]; then
+      already "ruleset '$name' already matches onboarding.yml"
+      record "ruleset" "ALREADY"
+      rm -f "$body"
+      ruleset_advice "$enforcement" "$name"
+      return 0
+    fi
+    gh_call write "update ruleset $name on the default branch" \
+      api -X PUT "/repos/$NWO/rulesets/$RULESET_ID" --input "$body"
+  else
+    gh_call write "create ruleset $name on the default branch" \
+      api -X POST "/repos/$NWO/rulesets" --input "$body"
+  fi
+
+  if [[ "$GH_RAN" -eq 0 ]]; then
+    log "     required approvals $approvals, dismiss stale $dismiss, code owner review $codeowner,"
+    log "     last push approval $last_push, conversation resolution $conversation,"
+    log "     block force pushes, block deletions, empty bypass list"
+    record "ruleset" "WOULD"
+  elif [[ "$GH_STATUS" -eq 0 ]]; then
+    changed "ruleset '$name' is in place on the default branch ($DEFAULT_BRANCH)"
+    CHANGES=$((CHANGES + 1))
+    record "ruleset" "CHANGED"
+  else
+    step_fail "ruleset" "could not write the ruleset — $(gh_first_line).
+     Create it by hand: https://github.com/$NWO/settings/rules"
+  fi
+  rm -f "$body"
+  ruleset_advice "$enforcement" "$name"
+}
+
+ruleset_advice() {
+  local enforcement="$1"
+  local name="$2"
+  if [[ "$enforcement" == "evaluate" ]]; then
+    warn "ruleset '$name' is in EVALUATE mode: it reports what it would have
+     blocked and blocks nothing. Nothing is protected yet.
+     Open a Pull Request, confirm you can still push a branch and merge it,
+     then flip it to Active at https://github.com/$NWO/settings/rules"
+    remaining "- [ ] **Flip the \`$name\` ruleset from Evaluate to Active** at <https://github.com/$NWO/settings/rules>. Until you do, \`$DEFAULT_BRANCH\` is not protected. Confirm first that you can still open a Pull Request."
+  else
+    log "  The bypass list is empty. If you cannot open a Pull Request after this,"
+    log "  edit the ruleset at https://github.com/$NWO/settings/rules"
+  fi
+}
+
+# =========================================================================
+# --phase checks
+# =========================================================================
+# The names of this repository's own checks, taken from the job-level `name:`
+# in each workflow. Job names sit at four spaces of indentation; step names are
+# deeper or prefixed with '- '.
+declared_check_names() {
+  local dir="$REPO_ROOT/.github/workflows"
+  [[ -d "$dir" ]] || return 0
+  # GitHub Actions accepts .yaml as readily as .yml; missing one would report
+  # the operator's own workflow as a third-party check.
+  { grep -h '^    name: ' "$dir"/*.yml "$dir"/*.yaml 2>/dev/null || true; } \
+    | sed -e 's/^    name: //' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" \
+    | sort -u
+}
+
+phase_checks() {
+  log ""
+  info "[phase checks: required status checks]"
+  network_ready "phase checks" || return 0
+
+  local name=""
+  name="$(cfg ruleset.name protect-main)"
+
+  gh_call read "the head of $DEFAULT_BRANCH" api "/repos/$NWO/commits/$DEFAULT_BRANCH" --jq '.sha'
+  if [[ "$GH_STATUS" -ne 0 ]]; then
+    step_fail "checks" "cannot read the head of $DEFAULT_BRANCH — $(gh_first_line)"
+    return 0
+  fi
+  local head=""
+  head="$GH_OUT"
+
+  # Check runs are attached to a commit, so this reads the real, reported names
+  # rather than anything derived from the workflow files.
+  # --paginate: a busy repository can report more than one page of check runs,
+  # and a partial list would silently require only some of them.
+  gh_call read "check runs on $head" api "/repos/$NWO/commits/$head/check-runs" \
+    --paginate --jq '.check_runs[].name'
+  if [[ "$GH_STATUS" -ne 0 ]]; then
+    step_fail "checks" "cannot read check runs — $(gh_first_line)"
+    return 0
+  fi
+
+  local reported=""
+  reported="$(printf '%s\n' "$GH_OUT" | sed '/^$/d' | sort -u)"
+  if [[ -z "$reported" ]]; then
+    step_skip "checks" "no check run has reported on $DEFAULT_BRANCH at ${head:0:12}.
+     A check name does not exist until the check has run once. Open a Pull
+     Request, let the workflows finish, merge it, then run this again."
+    return 0
+  fi
+
+  log "  Check runs that have reported on $DEFAULT_BRANCH at ${head:0:12}:"
+  printf '%s\n' "$reported" | sed 's/^/    /'
+
+  # Only names that both reported and belong to this repository's workflows. A
+  # required check that never reports blocks every merge, for ever.
+  local declared=""
+  declared="$(declared_check_names)"
+  local selected=()
+  local candidate=""
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    if printf '%s\n' "$declared" | grep -qxF "$candidate"; then
+      selected+=("$candidate")
+    fi
+  done < <(printf '%s\n' "$reported")
+
+  if [[ "${#selected[@]}" -eq 0 ]]; then
+    step_skip "checks" "none of the reported checks matches a job name in .github/workflows/.
+     Nothing was added: a required check that never reports blocks every merge."
+    return 0
+  fi
+
+  log ""
+  log "  Will be required (reported, and declared by this repository):"
+  local index=0
+  while [[ "$index" -lt "${#selected[@]}" ]]; do
+    printf '    %s\n' "${selected[$index]}"
+    index=$((index + 1))
+  done
+
+  local ignored=""
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    printf '%s\n' "$declared" | grep -qxF "$candidate" || ignored="$ignored, $candidate"
+  done < <(printf '%s\n' "$reported")
+  if [[ -n "$ignored" ]]; then
+    log ""
+    skip "not required (reported, but not one of this repository's workflow jobs):${ignored#,}"
+  fi
+
+  # Record the decision in the answers file before changing GitHub, so the
+  # committed record and the ruleset agree even if the API call then fails.
+  write_required_checks "${selected[@]}"
+
+  RULESET_CHECKS=("${selected[@]}")
+  local enforcement=""
+  local approvals=""
+  enforcement="$(cfg ruleset.enforcement active)"
+  approvals="$(cfg review.required_approvals 1)"
+  local dismiss=false codeowner=false last_push=false conversation=false
+  cfg_true review.dismiss_stale_reviews true && dismiss=true
+  cfg_true review.require_code_owner_review true && codeowner=true
+  cfg_true review.require_last_push_approval true && last_push=true
+  cfg_true review.require_conversation_resolution true && conversation=true
+
+  find_ruleset_id "$name"
+  if [[ -z "$RULESET_ID" ]]; then
+    step_skip "checks" "no ruleset named '$name' exists yet.
+     Run ./scripts/onboard --phase ruleset --apply first."
+    return 0
+  fi
+
+  local body=""
+  body="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  ruleset_payload "$name" "$enforcement" "$approvals" "$dismiss" "$codeowner" \
+    "$last_push" "$conversation" > "$body"
+  gh_call write "add ${#selected[@]} required status check(s) to ruleset $name" \
+    api -X PUT "/repos/$NWO/rulesets/$RULESET_ID" --input "$body"
+  if [[ "$GH_RAN" -eq 0 ]]; then
+    record "checks" "WOULD"
+  elif [[ "$GH_STATUS" -eq 0 ]]; then
+    changed "ruleset '$name' now requires ${#selected[@]} status check(s)"
+    CHANGES=$((CHANGES + 1))
+    record "checks" "CHANGED"
+  else
+    step_fail "checks" "could not update the ruleset — $(gh_first_line)"
+  fi
+  rm -f "$body"
+}
+
+# Rewrites exactly one line of the answers file. Everything else, including the
+# comments, is left byte for byte as it was.
+write_required_checks() {
+  local flow=""
+  local item=""
+  for item in "$@"; do
+    [[ -n "$flow" ]] && flow="$flow, "
+    flow="$flow\"$item\""
+  done
+  if [[ "$APPLY" -eq 0 ]]; then
+    would "record required_status_checks: [$flow] in ${CONFIG#"$REPO_ROOT"/}"
+    PLANNED=$((PLANNED + 1))
+    return 0
+  fi
+  local tmp=""
+  tmp="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  # The answers file is meant to be hand-editable, and the schema accepts the
+  # key in flow form ([a, b]) or block form (- a / - b). Replacing only the key
+  # line would leave block items dangling under it, so consume them too.
+  awk -v flow="[$flow]" '
+    /^  required_status_checks:/ {
+      print "  required_status_checks: " flow
+      skipping = 1
+      next
+    }
+    skipping && /^    -[[:space:]]/ { next }
+    skipping && /^[[:space:]]*$/    { next }
+    { skipping = 0; print }
+  ' "$CONFIG" > "$tmp"
+  mv "$tmp" "$CONFIG"
+  # Never leave the answers file in a state the contract rejects.
+  if ! agentkit validate --schema "$SCHEMA" --data "$CONFIG" --quiet >/dev/null 2>&1; then
+    step_fail "checks: record" "rewriting required_status_checks left
+     ${CONFIG#"$REPO_ROOT"/} invalid against its schema. Restore it from Git and
+     add the check names by hand."
+    return 0
+  fi
+  changed "recorded the required status checks in ${CONFIG#"$REPO_ROOT"/}"
+  CHANGES=$((CHANGES + 1))
+}
+
+# =========================================================================
+# ONBOARDING-REMAINING.md
+# =========================================================================
+# Everything the API cannot do, plus everything this run skipped. This file is
+# the honest output: it is what stops a green summary from meaning "finished".
+render_remaining() {
+  cat <<EOF
+# Onboarding — what is left for a human
+
+Written by \`./scripts/onboard\` on $(date +%Y-%m-%d) for \`$NWO\`.
+Everything here is something the API cannot do, or something this run skipped.
+Delete a line when it is done; delete the file when it is empty.
+
+## From this run
+
+EOF
+  if [[ "${#REMAIN[@]}" -eq 0 ]]; then
+    printf 'Nothing was skipped and nothing failed.\n'
+  else
+    local index=0
+    while [[ "$index" -lt "${#REMAIN[@]}" ]]; do
+      printf '%s\n' "${REMAIN[$index]}"
+      index=$((index + 1))
+    done
+  fi
+  cat <<EOF
+
+## Always a human's job
+
+These cannot be done through the API at all, or should not be.
+
+- [ ] **Every invited collaborator accepts their invitation.** Until they do,
+      they cannot review, and any CODEOWNERS rule naming them is ignored with
+      no error: <https://github.com/$NWO/settings/access>
+- [ ] **Code scanning (CodeQL) default setup.** It is a click, and it depends
+      on the languages GitHub detects — which is why this template ships no
+      \`codeql.yml\`: <https://github.com/$NWO/settings/security_analysis>
+- [ ] **Organisation policies and SSO.** Base permissions, allowed Actions,
+      SAML authorisation for anyone's token, and required two-factor
+      authentication are set on the organisation, not the repository.
+- [ ] **Features gated by GitHub Advanced Security** on a private repository:
+      secret scanning, push protection, secret-scanning validity checks:
+      <https://docs.github.com/code-security>
+- [ ] **Pin the third-party actions to commit SHAs** before you rely on this
+      repository. Tags move; SHAs do not. See docs/github-setup.md section 9.
+- [ ] **Required status checks.** Names do not exist until a check has run.
+      Open a Pull Request, let the workflows finish, then:
+      \`./scripts/onboard --phase checks --apply\`
+- [ ] **Walk the verification list** at the end of docs/github-setup.md with a
+      throwaway issue. It is the only way to know the rules actually bite.
+- [ ] **Confirm the account you use for agent work cannot merge.** That is the
+      single check this whole configuration exists to make true.
+
+## What no setting can enforce
+
+Agreements, not configuration — they are in AGENTS.md and CONTRIBUTING.md and
+they rely on people: verification in a genuinely fresh context, the plan
+approved before building started, the human owner actually reading the diff,
+nobody verifying their own build, and a truthful stage table in every Pull
+Request.
+EOF
+}
+
+write_remaining_file() {
+  log ""
+  if [[ "$APPLY" -eq 0 ]]; then
+    would "write ONBOARDING-REMAINING.md — here is what it would say:"
+    log ""
+    render_remaining | sed 's/^/  /'
+    return 0
+  fi
+  render_remaining > "$REMAINING_FILE"
+  changed "wrote ONBOARDING-REMAINING.md"
+}
+
+# =========================================================================
+# run
+# =========================================================================
+if [[ "$PHASE" == "checks" ]]; then
+  phase_checks
+else
+  if should_run local;   then phase_local;   fi
+  if should_run repo;    then phase_repo;    fi
+  if should_run people;  then phase_people;  fi
+  if should_run ruleset; then phase_ruleset; fi
+fi
+
+write_remaining_file
+
+# --- completion ----------------------------------------------------------
+# Completion means "every phase actually ran and succeeded", not merely "nothing
+# failed". A run with no gh skips three of the four phases and fails nothing;
+# stamping that as complete would arm the re-run guard against a repository that
+# was never configured.
+mark_complete() {
+  [[ "$APPLY" -eq 1 ]] || return 0
+  [[ "$(cfg completed false)" == "true" ]] && return 0
+  if [[ "$PHASE" != "all" ]]; then
+    warn "completed: true was not recorded: this run applied only --phase $PHASE.
+     Run './scripts/onboard --apply' once, with every phase, to finish."
+    return 0
+  fi
+  [[ "$FAILURES" -eq 0 ]] || return 0
+  if [[ "$GH_AVAILABLE" -ne 1 ]]; then
+    warn "completed: true was not recorded: no authenticated GitHub CLI, so the
+     repo, people and ruleset phases never ran. Only local files were written."
+    return 0
+  fi
+  if [[ "$SKIPS" -gt 0 ]]; then
+    warn "completed: true was not recorded: $SKIPS step(s) were skipped.
+     Work through ${REMAINING_FILE#"$REPO_ROOT"/}, then re-run './scripts/onboard --apply'."
+    return 0
+  fi
+  local tmp=""
+  local today=""
+  today="$(date +%Y-%m-%d)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/onboard.XXXXXX")"
+  # In place and minimally: two lines change, the comments stay.
+  awk -v today="$today" '
+    /^completed:[[:space:]]/    { print "completed: true"; next }
+    /^completed_at:[[:space:]]/ { print "completed_at: \"" today "\""; next }
+    { print }
+  ' "$CONFIG" > "$tmp"
+  mv "$tmp" "$CONFIG"
+  changed "recorded completed: true in ${CONFIG#"$REPO_ROOT"/}"
+}
+mark_complete
+
+# --- summary -------------------------------------------------------------
+log ""
+info "Summary for $NWO"
+index=0
+while [[ "$index" -lt "${#STEP_NAMES[@]}" ]]; do
+  printf '  %-40s %s\n' "${STEP_NAMES[$index]}" "${STEP_RESULTS[$index]}"
+  index=$((index + 1))
+done
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  error "$FAILURES step(s) failed, $SKIPS skipped. Nothing else was rolled back."
+elif [[ "$APPLY" -eq 0 ]]; then
+  ok "DRY RUN — $PLANNED change(s) planned, $SKIPS step(s) would be skipped. Nothing was changed."
+else
+  ok "APPLIED — $CHANGES change(s) made, $SKIPS step(s) skipped."
+fi
+
+log ""
+if [[ "$APPLY" -eq 0 ]]; then
+  log "Checklist:  would be written to ONBOARDING-REMAINING.md (printed above)"
+else
+  log "Checklist:  ${REMAINING_FILE#"$REPO_ROOT"/}"
+fi
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  log "Next: read the FAIL lines above, fix the cause, and run the same command again."
+  log "      Every step is idempotent, so a re-run only does what is still outstanding."
+  exit 1
+fi
+if [[ "$APPLY" -eq 0 ]]; then
+  log "Next: read the plan above, then run the same command with --apply,"
+  log "      with a human present. Nothing has been changed yet."
+elif [[ "$PHASE" == "checks" ]]; then
+  log "Next: open a throwaway Pull Request and confirm it cannot merge without"
+  log "      an approving review. Then work through ONBOARDING-REMAINING.md."
+else
+  log "Next: open a Pull Request so every workflow runs at least once, then"
+  log "      ./scripts/onboard --phase checks --apply to require those checks."
+fi

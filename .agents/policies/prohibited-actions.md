@@ -25,6 +25,16 @@ human to do the thing themselves, deliberately.
   changes are agent-system changes.
 - Do not use `gh api` for anything that writes to settings.
 
+**Exception — repository onboarding.** A human may invoke the
+`onboard-repository` skill once, at repository creation. It is the only stage
+permitted to change GitHub settings, and only by executing
+`./scripts/onboard --apply` with the human present and the printed plan
+confirmed. It never runs unattended, never in CI, and never after onboarding is
+complete — the script refuses if `onboarding.yml` records a completed run,
+absent `--force`. Invitations are confirmed separately even under `--apply`.
+This exception is exhausted by that one run; the prohibitions above resume
+immediately afterwards and apply to every other stage in the meantime.
+
 ## Secrets and data
 
 - **Never** print, log, echo, copy or commit a credential, token, key,
