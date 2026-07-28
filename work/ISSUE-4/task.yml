@@ -1,0 +1,103 @@
+# Task contract for issue #4 — the local mirror of the GitHub issue.
+# Schema: .agents/contracts/task.schema.json
+# Validate: ./scripts/task-validate --issue 4
+
+artifact: task
+schema_version: "0.1"
+
+issue: 4
+title: "Enforce branch scope on the base branch, and guard the onboarding config"
+type: agent-system
+risk: medium
+owner: "@tucktuck101"
+status: planning
+
+branch: agent-system/4-branch-scope-gate
+base_branch: main
+base_commit: "009607cdca9d22c9514d18b18abe6f1a9edd5345"
+created: "2026-07-28"
+
+acceptance_criteria:
+  - id: AC1
+    statement: "scripts/check-branch-scope exists, is executable, and documents itself"
+    check: "./scripts/check-branch-scope --help prints usage and exits 0"
+  - id: AC2
+    statement: "Agent-system paths changed on the base branch are rejected"
+    check: "On main with an uncommitted edit to scripts/check, ./scripts/check-branch-scope exits non-zero and prints the path"
+  - id: AC3
+    statement: "The same change on a correctly named branch is accepted"
+    check: "On agent-system/4-branch-scope-gate with the same edit, ./scripts/check-branch-scope exits 0"
+  - id: AC4
+    statement: "Merged history does not re-trigger the check"
+    check: "After merging an agent-system branch into main, ./scripts/check-branch-scope exits 0 on main with a clean tree; it considers only the working tree and commits ahead of origin/main"
+  - id: AC5
+    statement: "A repository mid-onboarding is exempt"
+    check: "With an onboarding.yml present that does not record completed: true, and .github/CODEOWNERS modified, ./scripts/check-branch-scope exits 0 and says why it skipped"
+  - id: AC6
+    statement: "An auditable escape hatch exists"
+    check: "ALLOW_BASE_BRANCH_AGENT_SYSTEM=1 ./scripts/check-branch-scope exits 0 and prints a warning naming the files"
+  - id: AC7
+    statement: "Mixing agent-system and product paths fails on any branch"
+    check: "With src/app.py and scripts/check both modified on a feature branch, ./scripts/check-branch-scope exits non-zero"
+  - id: AC8
+    statement: "The failure message is actionable"
+    check: "Failure output names each offending path and prints the ./scripts/worktree-create command that fixes it"
+  - id: AC9
+    statement: "The check is part of the standard repository check"
+    check: "./scripts/check runs check-branch-scope and lists it in the Summary block"
+  - id: AC10
+    statement: "A completed onboarding.yml cannot be committed to this template master"
+    check: "With a tracked onboarding.yml recording completed: true, ./scripts/validate-agent-config exits non-zero"
+  - id: AC11
+    statement: "The new behaviour is covered by tests"
+    check: "tests/scripts/check-branch-scope.sh covers AC2-AC7 and passes under ./scripts/test"
+  - id: AC12
+    statement: "The master/instance boundary is documented"
+    check: "docs/github-setup.md states that the master never runs full onboarding, never commits onboarding.yml, and uses --phase ruleset --config <path outside the repo>"
+  - id: AC13
+    statement: "The repository check passes on the branch"
+    check: "./scripts/check exits 0"
+
+exclusions:
+  - "The light lane in AGENTS.md section 6 — separate issue"
+  - "Promoting missing artefacts to hard failures in task-policy.yml — separate issue, depends on the light lane"
+  - "Deleting the work/ISSUE-* fixtures and adding a fixture-validity check — separate issue, also edits scripts/check, must land after this one"
+  - "Pinning GitHub Actions to commit SHAs — separate issue"
+  - "Splitting or refactoring scripts/onboard"
+
+dependencies: []
+
+risks:
+  - "A false positive blocks every user of ./scripts/check, including CI. AC4 and AC5 are the criteria that guard against this."
+  - "Adding a step to scripts/check conflicts with the fixture-cleanup issue, which edits the same file. That issue must land after this one."
+  - "The onboarding exemption keys off the working tree because scripts/onboard never commits. If that changes, AC5 breaks silently."
+
+scope:
+  allowed_paths:
+    - "work/ISSUE-4/**"
+    - "scripts/check-branch-scope"
+    - "scripts/check"
+    - "scripts/validate-agent-config"
+    - "tests/scripts/check-branch-scope.sh"
+    - "tests/scripts/agent-config.sh"
+    - "docs/github-setup.md"
+    - "AGENTS.md"
+    - "README.md"
+  forbidden_paths:
+    - "scripts/onboard"
+    - ".agents/contracts/**"
+    - ".github/workflows/**"
+
+verification:
+  commands:
+    - "./scripts/check"
+    - "./scripts/test"
+    - "./scripts/task-validate --issue 4"
+  independence: different-vendor-preferred
+
+documentation_impact: multiple
+architecture_impact: minor
+security_impact: none
+
+links:
+  prd: docs/prd0.md
