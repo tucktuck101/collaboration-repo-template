@@ -1,5 +1,21 @@
 # Human-led multi-agent collaboration template
 
+> ## 🧭 This is the template master
+>
+> **You are looking at the canonical source of the template, not a project
+> built with it.** Work in this repository *develops the template itself* —
+> `AGENTS.md`, `.agents/**`, `scripts/**`, `.github/**` — and follows the
+> `agent-system/<n>-<slug>` branch rules in [`AGENTS.md`](AGENTS.md) §5.
+>
+> **To use the template, do not commit here.** Click *Use this template* on
+> GitHub (or `gh repo create <name> --template <owner>/collaboration-repo-template`)
+> to generate your own repository, then run `./scripts/onboard --interactive`
+> in *that* repository. Generated repositories show a *generated from* link
+> back here.
+>
+> Delete this banner in a generated repository — if you can still see it in a
+> project repo, it was copied rather than generated.
+
 A GitHub repository template for two or more people who each use coding agents
 — Claude Code, Codex, Gemini CLI, GitHub Copilot, Cursor, or whatever comes
 next — and who still want changes that a human planned, reviewed, approved and
