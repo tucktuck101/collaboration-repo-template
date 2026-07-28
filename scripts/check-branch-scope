@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+#
+# check-branch-scope — enforce the branch rules in AGENTS.md section 5 and
+# prohibited action 10 from the command everyone already runs.
+
+set -Eeuo pipefail
+SCRIPT_NAME="check-branch-scope"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/check-branch-scope [options]
+
+Two rules, checked against the work in progress:
+
+  A. base branch    Agent-system files may not be changed on the base branch.
+                    Use agent-system/<n>-<slug> (AGENTS.md section 5).
+  B. mixing         Agent-system and product changes may not appear in the same
+                    change set, on any branch (prohibited action 10).
+
+Paths are classified the same way as .github/workflows/task-policy.yml:
+
+  agent-system  AGENTS.md, CLAUDE.md, GEMINI.md, .agents/, .github/,
+                scripts/, .cursor/, and this template's own test harness
+                (tests/run, tests/lib/, tests/scripts/, tests/fixtures/)
+  neutral       work/, docs/, onboarding.yml, project.env, any *.md not
+                listed above
+  product       everything else
+
+What counts as "the work in progress" is deliberately narrow: the working tree
+(staged, unstaged and untracked) plus any commits made directly onto
+origin/<base>. Merged history is never re-examined, so CI on the base branch
+stays green after a legitimate merge.
+
+Skipped, with the reason printed, when:
+  * this is not a git repository
+  * HEAD is detached (verifier worktrees run detached by design)
+  * an onboarding.yml exists that does not record completed: true — a freshly
+    generated repository writes .github/CODEOWNERS during onboarding
+
+Options:
+  --base <branch>    Treat this branch as the base; default: origin/HEAD, else main
+  --warn-only        Report violations but exit 0
+  -h, --help         Show this help
+
+Environment:
+  ALLOW_BASE_BRANCH_AGENT_SYSTEM=1
+      Downgrade rule A to a warning. Deliberate friction: it is an escape
+      hatch for a real exception, not a way to switch the check off.
+
+Exit status: 0 when clean, skipped or warned; 1 on a violation.
+EOF
+}
+
+BASE_OVERRIDE=""
+WARN_ONLY=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --base) BASE_OVERRIDE="${2:-}"; shift 2 ;;
+    --base=*) BASE_OVERRIDE="${1#*=}"; shift ;;
+    --warn-only) WARN_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+if ! in_git_repo; then
+  skip "not a git repository; nothing to check"
+  exit 0
+fi
+
+BRANCH="$(current_branch)"
+if [[ "$BRANCH" == "HEAD" || "$BRANCH" == "UNKNOWN" ]]; then
+  skip "HEAD is detached; branch rules do not apply (verifier worktrees run detached)"
+  exit 0
+fi
+
+BASE="${BASE_OVERRIDE:-$(default_base_branch)}"
+
+# --- collect the change set ----------------------------------------------
+# Working tree first: staged, unstaged and untracked. NUL-delimited throughout,
+# because this repository's own directory name contains a space.
+collect_worktree() {
+  local entry status path original
+  while IFS= read -r -d '' entry; do
+    [[ -n "$entry" ]] || continue
+    status="${entry:0:2}"
+    path="${entry:3}"
+    printf '%s\n' "$path"
+    # A rename or copy is followed by its original path as a separate field.
+    if [[ "$status" == R* || "$status" == C* ]]; then
+      if IFS= read -r -d '' original; then
+        [[ -n "$original" ]] && printf '%s\n' "$original"
+      fi
+    fi
+  done < <(git -C "$REPO_ROOT" status --porcelain -z -uall 2>/dev/null || true)
+}
+
+# Then any commits ahead of the remote base. Absent on a shallow CI clone or a
+# repository with no remote — say so rather than silently checking less.
+#
+# First-parent, non-merge commits only. Work that arrived by merge sits on a
+# second parent, so --first-parent skips it: it was authored and reviewed on a
+# branch, and re-flagging it here would fail every legitimate merge. What
+# remains on the first-parent chain is exactly what this check exists to catch
+# — commits made straight onto the base branch. The merge commit itself is
+# excluded by --no-merges, since its own diff is the merged work.
+AHEAD_CHECKED=1
+collect_ahead() {
+  local commit
+  if ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/$BASE"; then
+    AHEAD_CHECKED=0
+    return 0
+  fi
+  while IFS= read -r commit; do
+    [[ -n "$commit" ]] || continue
+    git -C "$REPO_ROOT" diff-tree --no-commit-id --name-only -r -z "$commit" 2>/dev/null \
+      | tr '\0' '\n' || true
+  done < <(git -C "$REPO_ROOT" rev-list --no-merges --first-parent \
+             "origin/$BASE..HEAD" 2>/dev/null || true)
+}
+
+CHANGED=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  CHANGED+=("$line")
+done < <(collect_worktree; collect_ahead)
+
+# De-duplicate, preserving order.
+UNIQUE=()
+for file in ${CHANGED[@]+"${CHANGED[@]}"}; do
+  duplicate=0
+  for seen in ${UNIQUE[@]+"${UNIQUE[@]}"}; do
+    [[ "$seen" == "$file" ]] && duplicate=1 && break
+  done
+  [[ "$duplicate" -eq 0 ]] && UNIQUE+=("$file")
+done
+CHANGED=(${UNIQUE[@]+"${UNIQUE[@]}"})
+
+# --- classify -------------------------------------------------------------
+classify() {
+  case "$1" in
+    .worktrees/*)                             printf 'ignore\n' ;;
+    AGENTS.md|CLAUDE.md|GEMINI.md)            printf 'agent\n' ;;
+    .agents/*|.github/*|scripts/*|.cursor/*)  printf 'agent\n' ;;
+    # This template's own test harness exercises the agent-system scripts, so a
+    # change to scripts/ and its tests is one change, not a mix. A project's own
+    # tests live elsewhere in tests/ and stay classified as product.
+    tests/run|tests/lib/*|tests/scripts/*|tests/fixtures/*)
+                                              printf 'agent\n' ;;
+    # Template-owned repository configuration, not product code. onboarding.yml
+    # in particular is written on the base branch during onboarding, alongside
+    # .github/CODEOWNERS, and must not read as a product change.
+    onboarding.yml|project.env)               printf 'neutral\n' ;;
+    work/*|docs/*|*.md)                       printf 'neutral\n' ;;
+    *)                                        printf 'product\n' ;;
+  esac
+}
+
+AGENT_PATHS=()
+PRODUCT_PATHS=()
+for file in ${CHANGED[@]+"${CHANGED[@]}"}; do
+  case "$(classify "$file")" in
+    agent)   AGENT_PATHS+=("$file") ;;
+    product) PRODUCT_PATHS+=("$file") ;;
+  esac
+done
+
+info "Branch scope check"
+log "  branch:  $BRANCH   base: $BASE"
+log "  changed: ${#CHANGED[@]} file(s) in progress — ${#AGENT_PATHS[@]} agent-system, ${#PRODUCT_PATHS[@]} product"
+if [[ "$AHEAD_CHECKED" -eq 0 ]]; then
+  log "  note:    origin/$BASE is not present locally; checked the working tree only"
+fi
+log ""
+
+VIOLATIONS=0
+
+# --- rule A: agent-system changes on the base branch ----------------------
+if [[ "$BRANCH" == "$BASE" && "${#AGENT_PATHS[@]}" -gt 0 ]]; then
+  if [[ -f "$REPO_ROOT/onboarding.yml" ]] \
+     && ! grep -Eq '^completed:[[:space:]]*true' "$REPO_ROOT/onboarding.yml"; then
+    skip "onboarding is in progress (onboarding.yml does not record completed: true)
+     — ./scripts/onboard writes .github/CODEOWNERS on the base branch by design"
+  elif [[ -n "${ALLOW_BASE_BRANCH_AGENT_SYSTEM:-}" ]]; then
+    warn "ALLOW_BASE_BRANCH_AGENT_SYSTEM is set — allowing ${#AGENT_PATHS[@]} agent-system
+     change(s) on '$BRANCH'. This is an exception; record it in the handoff."
+    for file in "${AGENT_PATHS[@]}"; do log "       $file"; done
+  else
+    error "agent-system files changed on the base branch '$BRANCH':"
+    for file in "${AGENT_PATHS[@]}"; do log "       $file"; done
+    log ""
+    log "     Agent-system work belongs on its own branch (AGENTS.md section 5):"
+    log "       ./scripts/worktree-create --issue <n> --role build"
+    log "     Or, for an exception you can justify in the handoff:"
+    log "       ALLOW_BASE_BRANCH_AGENT_SYSTEM=1 ./scripts/check"
+    VIOLATIONS=$((VIOLATIONS + 1))
+  fi
+fi
+
+# --- rule B: mixing agent-system and product changes ----------------------
+if [[ "${#AGENT_PATHS[@]}" -gt 0 && "${#PRODUCT_PATHS[@]}" -gt 0 ]]; then
+  error "this change mixes agent-system and product paths (prohibited action 10):"
+  log "     agent-system:"
+  for file in "${AGENT_PATHS[@]}"; do log "       $file"; done
+  log "     product:"
+  for file in "${PRODUCT_PATHS[@]}"; do log "       $file"; done
+  log ""
+  log "     Split them: agent-system work uses its own issue and branch."
+  VIOLATIONS=$((VIOLATIONS + 1))
+fi
+
+log ""
+if [[ "$VIOLATIONS" -gt 0 ]]; then
+  error "$VIOLATIONS branch-scope violation(s)."
+  [[ "$WARN_ONLY" -eq 1 ]] && exit 0
+  exit 1
+fi
+ok "Branch scope is correct for '$BRANCH'."
