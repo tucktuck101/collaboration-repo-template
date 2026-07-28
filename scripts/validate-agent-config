@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+#
+# validate-agent-config — check the agent system is internally consistent.
+
+set -Eeuo pipefail
+SCRIPT_NAME="validate-agent-config"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/validate-agent-config [--quiet]
+
+Checks that the agent system hangs together:
+
+  * every YAML file under .agents/ and .github/ parses
+  * .agents/manifest.yml points at files that exist:
+      canonical instructions, generated shims, roles, policies, contracts,
+      templates, skills
+  * every role file declares a matching name, and every skill it lists exists
+  * every skill directory is referenced by at least one role
+  * every contract in .agents/contracts/ is valid JSON with a $schema and type
+  * every GitHub Issue Form and workflow parses
+  * workflows declare least-privilege permissions and pin third-party actions
+  * .agents/local-bindings.yml is not committed
+  * no obvious secret material is committed under .agents/ or .github/
+
+Options:
+  --quiet      Only print problems and the summary
+  -h, --help   Show this help
+
+Exit status: 0 when consistent, 1 otherwise.
+EOF
+}
+
+QUIET=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quiet) QUIET=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+FAILURES=0
+WARNINGS=0
+fail_check() { error "$*"; FAILURES=$((FAILURES + 1)); }
+warn_check() { warn "$*"; WARNINGS=$((WARNINGS + 1)); }
+note() { [[ "$QUIET" -eq 1 ]] || ok "$*"; }
+
+MANIFEST="$REPO_ROOT/.agents/manifest.yml"
+[[ -f "$MANIFEST" ]] || die "missing .agents/manifest.yml"
+
+# 1. YAML parses -----------------------------------------------------------
+info "YAML syntax"
+# .agents/templates/ holds {{TOKEN}} templates, which are not valid YAML until
+# they are rendered. They are checked separately, by rendering them.
+yaml_files=()
+while IFS= read -r file; do yaml_files+=("$file"); done < <(
+  find "$REPO_ROOT/.agents" "$REPO_ROOT/.github" -type f \
+    \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null \
+    | grep -v "^$REPO_ROOT/.agents/templates/" | sort
+)
+if [[ "${#yaml_files[@]}" -gt 0 ]]; then
+  if output="$(agentkit yaml "${yaml_files[@]}" --quiet 2>&1)"; then
+    note "${#yaml_files[@]} YAML file(s) parsed"
+  else
+    fail_check "YAML parse errors:
+$(printf '%s' "$output" | sed 's/^/       /')"
+  fi
+fi
+
+# Render each YAML template with sample values and check the result parses.
+render_dir="$(mktemp -d "${TMPDIR:-/tmp}/agent-template-render.XXXXXX")"
+trap 'rm -rf "$render_dir"' EXIT
+sample_sha="$(printf '%040d' 0 | tr '0' 'a')"
+for template in "$REPO_ROOT"/.agents/templates/*.yml; do
+  [[ -f "$template" ]] || continue
+  rendered="$render_dir/$(basename "$template")"
+  sed -e 's|{{ISSUE}}|1|g' \
+      -e 's|{{BRANCH}}|issue/1-sample|g' \
+      -e 's|{{BASE_BRANCH}}|main|g' \
+      -e "s|{{BASE_COMMIT}}|$sample_sha|g" \
+      -e 's|{{DATE}}|2026-01-01|g' \
+      "$template" > "$rendered"
+  if output="$(agentkit yaml "$rendered" --quiet 2>&1)"; then
+    note "template renders to valid YAML: $(basename "$template")"
+  else
+    fail_check "template does not render to valid YAML: $(basename "$template")
+$(printf '%s' "$output" | sed 's/^/       /')"
+  fi
+done
+
+# 2. Manifest references ---------------------------------------------------
+log ""
+info "Manifest references"
+get() { agentkit get "$MANIFEST" "$1" --default "" 2>/dev/null || true; }
+list() {
+  agentkit get "$MANIFEST" "$1" --default "[]" 2>/dev/null \
+    | "$(python_bin)" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "[]")
+except json.JSONDecodeError:
+    sys.exit(0)
+for item in data if isinstance(data, list) else []:
+    if isinstance(item, str):
+        print(item)
+'
+}
+
+require_path() {
+  local path="$1" label="$2"
+  if [[ -z "$path" ]]; then
+    fail_check "$label is not set in the manifest"
+  elif [[ -e "$REPO_ROOT/$path" ]]; then
+    note "$label -> $path"
+  else
+    fail_check "$label points at a missing path: $path"
+  fi
+}
+
+CANONICAL="$(get instructions.canonical)"
+require_path "$CANONICAL" "instructions.canonical"
+require_path "$(get paths.skills_root)" "paths.skills_root"
+require_path "$(get paths.roles_root)" "paths.roles_root"
+require_path "$(get paths.policies_root)" "paths.policies_root"
+require_path "$(get paths.contracts_root)" "paths.contracts_root"
+require_path "$(get paths.templates_root)" "paths.templates_root"
+require_path "$(get paths.work_root)" "paths.work_root"
+require_path "$(get paths.scripts_root)" "paths.scripts_root"
+
+while IFS= read -r generated; do
+  [[ -n "$generated" ]] || continue
+  require_path "$generated" "instructions.generated"
+done < <(list instructions.generated)
+
+for policy_key in permissions approvals branching context_management prohibited_actions; do
+  require_path "$(get "policies.$policy_key")" "policies.$policy_key"
+done
+
+# 3. Roles -----------------------------------------------------------------
+log ""
+info "Roles"
+declared_skills_file="$(mktemp)"
+trap 'rm -f "$declared_skills_file"; rm -rf "$render_dir"' EXIT
+
+while IFS= read -r role; do
+  [[ -n "$role" ]] || continue
+  definition="$(get "roles.$role.definition")"
+  if [[ -z "$definition" || ! -f "$REPO_ROOT/$definition" ]]; then
+    fail_check "role '$role': definition file missing ($definition)"
+    continue
+  fi
+  role_name="$(agentkit get "$REPO_ROOT/$definition" name --default "" 2>/dev/null || true)"
+  if [[ "$role_name" != "$role" ]]; then
+    fail_check "$definition declares name '$role_name' but the manifest calls it '$role'"
+  fi
+  access="$(get "roles.$role.access")"
+  [[ -n "$access" ]] || fail_check "role '$role': no access level declared in the manifest"
+  while IFS= read -r skill; do
+    [[ -n "$skill" ]] || continue
+    printf '%s\n' "$skill" >> "$declared_skills_file"
+    if [[ ! -f "$REPO_ROOT/.agents/skills/$skill/SKILL.md" ]]; then
+      fail_check "role '$role' lists skill '$skill', which has no SKILL.md"
+    fi
+  done < <(agentkit get "$REPO_ROOT/$definition" skills --default "[]" 2>/dev/null \
+            | "$(python_bin)" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "[]")
+except json.JSONDecodeError:
+    sys.exit(0)
+for item in data if isinstance(data, list) else []:
+    print(item)
+')
+  note "role '$role' -> $definition ($access)"
+done < <(agentkit keys "$MANIFEST" roles)
+
+# 4. Skills are reachable --------------------------------------------------
+log ""
+info "Skill coverage"
+while IFS= read -r dir; do
+  skill="$(basename "$dir")"
+  if ! grep -qx "$skill" "$declared_skills_file" 2>/dev/null; then
+    warn_check "skill '$skill' is not listed by any role. Add it to a role's
+     skills list, or remove it."
+  fi
+done < <(find "$REPO_ROOT/.agents/skills" -mindepth 1 -maxdepth 1 -type d | sort)
+note "$(wc -l < "$declared_skills_file" | tr -d ' ') skill reference(s) from roles"
+
+# 5. Artefact definitions --------------------------------------------------
+log ""
+info "Artefact contracts and templates"
+while IFS='|' read -r artefact template schema; do
+  [[ -n "$artefact" ]] || continue
+  [[ -z "$template" ]] || require_path "$template" "artefact '$artefact' template"
+  [[ -z "$schema" ]] || require_path "$schema" "artefact '$artefact' schema"
+done < <(agentkit get "$MANIFEST" artifacts --default "[]" \
+          | "$(python_bin)" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "[]")
+except json.JSONDecodeError:
+    sys.exit(0)
+for item in data if isinstance(data, list) else []:
+    if isinstance(item, dict):
+        print("%s|%s|%s" % (item.get("id", "?"), item.get("template", ""), item.get("schema", "")))
+')
+
+# 6. Contracts are valid JSON Schema documents -----------------------------
+log ""
+info "JSON Schema documents"
+schema_files=()
+while IFS= read -r file; do schema_files+=("$file"); done < <(
+  find "$REPO_ROOT/.agents/contracts" -type f -name '*.json' | sort
+)
+if [[ "${#schema_files[@]}" -eq 0 ]]; then
+  fail_check "no JSON Schema files found in .agents/contracts/"
+else
+  if output="$(agentkit json "${schema_files[@]}" --quiet 2>&1)"; then
+    note "${#schema_files[@]} contract(s) are valid JSON"
+  else
+    fail_check "invalid JSON in contracts:
+$(printf '%s' "$output" | sed 's/^/       /')"
+  fi
+  for schema in "${schema_files[@]}"; do
+    if ! grep -q '"\$schema"' "$schema"; then
+      warn_check "$(basename "$schema") has no \$schema declaration"
+    fi
+    if ! grep -q '"type"' "$schema"; then
+      fail_check "$(basename "$schema") declares no root type"
+    fi
+  done
+fi
+
+# 7. Workflows and issue forms ---------------------------------------------
+log ""
+info "GitHub configuration"
+workflow_files=()
+while IFS= read -r file; do workflow_files+=("$file"); done < <(
+  find "$REPO_ROOT/.github/workflows" -type f \( -name '*.yml' -o -name '*.yaml' \) 2>/dev/null | sort
+)
+if [[ "${#workflow_files[@]}" -gt 0 ]]; then
+  if output="$(agentkit workflow-audit "${workflow_files[@]}" \
+                 --allow-write pull-requests --allow-write issues --quiet 2>&1)"; then
+    note "${#workflow_files[@]} workflow(s) audited"
+    [[ -z "$output" ]] || printf '%s\n' "$output"
+  else
+    fail_check "workflow audit failed:
+$(printf '%s' "$output" | sed 's/^/       /')"
+  fi
+else
+  warn_check "no workflows found in .github/workflows/"
+fi
+
+for form in "$REPO_ROOT"/.github/ISSUE_TEMPLATE/*.yml; do
+  [[ -f "$form" ]] || continue
+  name="$(basename "$form")"
+  if [[ "$name" == "config.yml" ]]; then continue; fi
+  if [[ -z "$(agentkit get "$form" name --default "" 2>/dev/null)" ]]; then
+    fail_check "issue form $name has no 'name' field"
+  fi
+  if [[ -z "$(agentkit get "$form" body.0.type --default "" 2>/dev/null)" ]]; then
+    fail_check "issue form $name has no 'body' entries"
+  fi
+done
+note "issue forms checked"
+
+# 8. Local bindings and secrets --------------------------------------------
+log ""
+info "Local bindings and secrets"
+if in_git_repo && git -C "$REPO_ROOT" ls-files --error-unmatch \
+     .agents/local-bindings.yml >/dev/null 2>&1; then
+  fail_check ".agents/local-bindings.yml is tracked by Git. It is a personal file:
+     git rm --cached .agents/local-bindings.yml"
+else
+  note ".agents/local-bindings.yml is not committed"
+fi
+if ! grep -q 'local-bindings.yml' "$REPO_ROOT/.gitignore" 2>/dev/null; then
+  fail_check ".gitignore does not ignore .agents/local-bindings.yml"
+fi
+
+secret_hits=0
+while IFS= read -r hit; do
+  [[ -n "$hit" ]] || continue
+  fail_check "possible secret material committed: $hit"
+  secret_hits=$((secret_hits + 1))
+done < <(grep -rIl -E '(-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{32,})' \
+           "$REPO_ROOT/.agents" "$REPO_ROOT/.github" "$REPO_ROOT/scripts" 2>/dev/null || true)
+[[ "$secret_hits" -eq 0 ]] && note "no obvious secret material found"
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  error "$FAILURES problem(s), $WARNINGS warning(s) in the agent configuration."
+  exit 1
+fi
+ok "Agent configuration is consistent ($WARNINGS warning(s))."

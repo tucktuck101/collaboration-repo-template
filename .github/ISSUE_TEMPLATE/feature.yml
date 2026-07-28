@@ -1,0 +1,114 @@
+name: Feature
+description: A change that delivers new user-visible value.
+title: "feat: "
+labels: ["type:feature", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One issue, one branch, one human owner. Fill this in well enough that
+        someone else could plan it without asking you a question.
+  - type: input
+    id: owner
+    attributes:
+      label: Human owner
+      description: The person accountable for this change and its merge.
+      placeholder: "@handle"
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: What a user will be able to do that they cannot do today.
+      placeholder: A user can export a project as CSV from the project page.
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: Current behaviour
+      description: What happens today, and where in the product.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: >-
+        One per line, numbered AC1, AC2, … Each must be observable — name the
+        command to run or the specific thing to inspect. "Works correctly" is
+        not a criterion.
+      value: |
+        AC1. <outcome> — observed by: <command or inspection>
+        AC2.
+    validations:
+      required: true
+  - type: textarea
+    id: exclusions
+    attributes:
+      label: Explicit exclusions
+      description: Adjacent things this issue deliberately does not change.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Other issues this is blocked by or blocks, and why.
+      placeholder: Blocked by #38 (storage migration).
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      description: How bad is it if this goes wrong, and how hard is it to reverse?
+      options:
+        - "low — isolated, easily reverted"
+        - "medium — touches shared code or data"
+        - "high — security, data, migrations, or hard to reverse"
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: Known risks
+      description: What could go wrong, in plain language.
+  - type: textarea
+    id: verification
+    attributes:
+      label: Suggested verification
+      description: What an independent verifier should run and inspect.
+      value: |
+        ./scripts/check
+  - type: dropdown
+    id: documentation
+    attributes:
+      label: Documentation impact
+      options:
+        - none
+        - README
+        - user guide
+        - developer guide
+        - architecture
+        - ADR required
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Architecture impact
+      options:
+        - "none"
+        - "minor — fits the existing structure"
+        - "material — needs an ADR before building"
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: Every acceptance criterion names how it will be observed.
+          required: true
+        - label: I am the human owner, or I have named one above.
+          required: true

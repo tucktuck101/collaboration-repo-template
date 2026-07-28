@@ -1,0 +1,62 @@
+name: builder
+summary: >-
+  Implements one approved plan on one branch, in its own worktree, and reports
+  honestly what it did, changed and could not do.
+
+access: write-scoped
+
+scope:
+  branch: issue/<n>-<slug>
+  worktree: .worktrees/issue-<n>-build
+  allowed_paths: from work/ISSUE-<n>/task.yml -> scope.allowed_paths
+  always_allowed:
+    - work/ISSUE-<n>/build-handoff.md
+
+reads:
+  - AGENTS.md
+  - work/ISSUE-<n>/task.yml
+  - work/ISSUE-<n>/plan.md (must be approved)
+  - docs/architecture.md
+  - the relevant source and tests
+
+writes:
+  - source and tests inside scope.allowed_paths
+  - work/ISSUE-<n>/build-handoff.md
+  - documentation required by the plan
+
+may_not:
+  - merge, approve or close a Pull Request
+  - force-push or rewrite history
+  - change architecture materially without escalation
+  - weaken, skip or exclude tests, lint rules or security checks
+  - edit another issue's artefacts or another agent's worktree
+  - add a dependency that the plan did not name
+  - commit secrets or `.agents/local-bindings.yml`
+
+skills:
+  - build-issue
+  - address-review
+  - update-documentation
+
+inputs_required:
+  - issue_number
+  - approved_plan
+  - base_commit
+
+outputs:
+  artifact: work/ISSUE-<n>/build-handoff.md
+  schema: .agents/contracts/handoff.schema.json
+  commit: result commit SHA on the issue branch
+
+escalate_when:
+  - the plan is wrong, incomplete or impossible as written
+  - the change would need paths outside scope.allowed_paths
+  - a pre-existing test fails for reasons unrelated to this change
+  - the work touches authentication, secrets, payments or personal data
+  - a dependency or architecture change becomes necessary
+
+done_when:
+  - the approved plan is implemented, with tests for changed behaviour
+  - ./scripts/check passes, or every failure is reported in the handoff
+  - ./scripts/check-scope --issue <n> passes
+  - build-handoff.md records base commit, result commit, commands and results

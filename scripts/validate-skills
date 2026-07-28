@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+#
+# validate-skills — check every SKILL.md is well formed and complete.
+
+set -Eeuo pipefail
+SCRIPT_NAME="validate-skills"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/validate-skills [--skill <name>]
+
+For every .agents/skills/<name>/SKILL.md, checks:
+
+  * YAML frontmatter parses and contains 'name' and 'description'
+  * 'name' matches the directory name
+  * 'description' says when to use the skill, and is long enough to route on
+  * all required sections are present:
+      Purpose, When to use, When not to use, Inputs, Required reading order,
+      Procedure, Outputs, Permission boundaries, Escalation,
+      Completion criteria
+  * repository paths referenced in backticks exist
+  * every skill directory contains a SKILL.md
+
+Options:
+  --skill <name>   Validate a single skill
+  -h, --help       Show this help
+
+Exit status: 0 if every skill is valid, 1 otherwise.
+EOF
+}
+
+ONLY=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skill) ONLY="${2:-}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+SKILLS_ROOT="$REPO_ROOT/.agents/skills"
+[[ -d "$SKILLS_ROOT" ]] || die "skills directory not found: $SKILLS_ROOT"
+
+REQUIRED_SECTIONS=(
+  "Purpose"
+  "When to use"
+  "When not to use"
+  "Inputs"
+  "Required reading order"
+  "Procedure"
+  "Outputs"
+  "Permission boundaries"
+  "Escalation"
+  "Completion criteria"
+)
+
+FAILURES=0
+COUNT=0
+fail_check() { error "$*"; FAILURES=$((FAILURES + 1)); }
+
+check_referenced_paths() {
+  local file="$1" rel="$2" missing=0 token path
+  while IFS= read -r token; do
+    path="${token#\`}"; path="${path%\`}"; path="${path#./}"
+    case "$path" in
+      *"<"*|*"*"*|*"|"*|*" "*) continue ;;
+    esac
+    [[ -n "$path" ]] || continue
+    # Git-ignored paths (for example .agents/local-bindings.yml) are referenced
+    # deliberately and are absent by design.
+    if in_git_repo && git -C "$REPO_ROOT" check-ignore -q "$path" 2>/dev/null; then
+      continue
+    fi
+    if [[ ! -e "$REPO_ROOT/$path" ]]; then
+      fail_check "$rel references a path that does not exist: $path"
+      missing=$((missing + 1))
+    fi
+  done < <(grep -o '`[^`]*`' "$file" 2>/dev/null \
+            | grep -E '`(\./)?(\.agents|\.github|scripts|docs|tests|work)/[A-Za-z0-9._/-]+`' \
+            | sort -u || true)
+  [[ "$missing" -eq 0 ]] || true
+  return 0
+}
+
+validate_one() {
+  local dir="$1" name file rel before
+  before="$FAILURES"
+  name="$(basename "$dir")"
+  file="$dir/SKILL.md"
+  rel=".agents/skills/$name/SKILL.md"
+  COUNT=$((COUNT + 1))
+
+  if [[ ! -f "$file" ]]; then
+    fail_check "$name: no SKILL.md in $dir"
+    return 0
+  fi
+
+  local frontmatter
+  if ! frontmatter="$(agentkit frontmatter "$file" 2>&1)"; then
+    fail_check "$rel: frontmatter problem
+$(printf '%s' "$frontmatter" | sed 's/^/       /')"
+    return 0
+  fi
+
+  local declared_name description
+  declared_name="$(agentkit get "$file" name --kind frontmatter --default "" 2>/dev/null || true)"
+  description="$(agentkit get "$file" description --kind frontmatter --default "" 2>/dev/null || true)"
+
+  if [[ -z "$declared_name" ]]; then
+    fail_check "$rel: frontmatter is missing 'name'"
+  elif [[ "$declared_name" != "$name" ]]; then
+    fail_check "$rel: frontmatter name '$declared_name' does not match directory '$name'"
+  fi
+
+  if [[ -z "$description" ]]; then
+    fail_check "$rel: frontmatter is missing 'description'"
+  elif [[ "${#description}" -lt 40 ]]; then
+    fail_check "$rel: description is too short (${#description} chars). It must say
+       *when* to use the skill — that is what an agent routes on."
+  fi
+
+  local args=() sections_output
+  for section in "${REQUIRED_SECTIONS[@]}"; do args+=(--section "$section"); done
+  if ! sections_output="$(agentkit sections "$file" "${args[@]}" --quiet 2>&1)"; then
+    fail_check "$rel: missing required section(s)
+$(printf '%s' "$sections_output" | sed 's/^/       /')"
+  fi
+
+  check_referenced_paths "$file" "$rel"
+
+  [[ "$FAILURES" -eq "$before" ]] && ok "$rel"
+  return 0
+}
+
+if [[ -n "$ONLY" ]]; then
+  [[ -d "$SKILLS_ROOT/$ONLY" ]] || die "no such skill: $ONLY"
+  validate_one "$SKILLS_ROOT/$ONLY"
+else
+  while IFS= read -r dir; do
+    validate_one "$dir"
+  done < <(find "$SKILLS_ROOT" -mindepth 1 -maxdepth 1 -type d | sort)
+fi
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  error "$FAILURES problem(s) across $COUNT skill(s)."
+  exit 1
+fi
+ok "$COUNT skill(s) valid."

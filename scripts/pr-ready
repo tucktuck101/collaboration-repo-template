@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+#
+# pr-ready — one command to answer "can this open, or merge?"
+
+set -Eeuo pipefail
+SCRIPT_NAME="pr-ready"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/pr-ready --issue <number> [options]
+
+Runs, in order:
+
+   1. task-validate --stage build (or --stage verify with --merge)
+   2. check-scope
+   3. check                          the full repository check
+   4. validate-agent-config
+   5. check-agent-instructions
+   6. check-verification-freshness   (required with --merge)
+   7. secret scan                    gitleaks, when installed
+   8. git status                     clean tree, branch name, upstream
+
+Prints one overall result:
+
+  READY                 everything required passed
+  READY_WITH_WARNINGS   nothing failed, but read the warnings first
+  NOT_READY             at least one required check failed
+
+Options:
+  --issue <number>   Issue number (required)
+  --merge            Also require verification freshness and a passing verdict
+  --skip-check       Skip step 3 (useful for a fast pre-flight)
+  -h, --help         Show this help
+
+Exit status: 0 for READY and READY_WITH_WARNINGS, 1 for NOT_READY.
+EOF
+}
+
+ISSUE=""; MERGE=0; SKIP_CHECK=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --merge) MERGE=1; shift ;;
+    --skip-check) SKIP_CHECK=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+ISSUE="$(validate_issue_number "$ISSUE")"
+S="$REPO_ROOT/scripts"
+NAMES=(); RESULTS=()
+FAILED=0; WARNED=0
+
+record() { NAMES+=("$1"); RESULTS+=("$2"); }
+
+step() {
+  local label="$1" required="$2"; shift 2
+  log ""
+  info "[$label]"
+  local status=0
+  # A failing step is expected here and must not fire the ERR trap, which bash
+  # runs even under `set +e`.
+  set +e; trap - ERR
+  "$@"
+  status=$?
+  trap 'on_error $LINENO' ERR; set -e
+  if [[ "$status" -eq 0 ]]; then
+    record "$label" "PASS"
+  elif [[ "$required" -eq 1 ]]; then
+    record "$label" "FAIL"
+    FAILED=$((FAILED + 1))
+  else
+    record "$label" "WARN"
+    WARNED=$((WARNED + 1))
+  fi
+}
+
+if [[ "$MERGE" -eq 1 ]]; then
+  step "task-validate (verify)" 1 "$S/task-validate" --issue "$ISSUE" --stage verify
+else
+  step "task-validate (build)" 1 "$S/task-validate" --issue "$ISSUE" --stage build
+fi
+
+step "check-scope" 1 "$S/check-scope" --issue "$ISSUE"
+
+if [[ "$SKIP_CHECK" -eq 1 ]]; then
+  log ""
+  skip "[check] skipped by request"
+  record "check" "SKIPPED"
+else
+  step "check" 1 "$S/check"
+fi
+
+step "validate-agent-config" 1 "$S/validate-agent-config" --quiet
+step "check-agent-instructions" 1 "$S/check-agent-instructions"
+
+if [[ "$MERGE" -eq 1 ]]; then
+  step "verification-freshness" 1 "$S/check-verification-freshness" --issue "$ISSUE"
+else
+  step "verification-freshness" 0 "$S/check-verification-freshness" --issue "$ISSUE"
+fi
+
+log ""
+info "[secret scan]"
+if have gitleaks; then
+  if gitleaks detect --no-banner --redact --source "$REPO_ROOT" >/dev/null 2>&1; then
+    ok "gitleaks found no secrets"
+    record "secret scan" "PASS"
+  else
+    error "gitleaks reported findings. Run: gitleaks detect --redact"
+    record "secret scan" "FAIL"
+    FAILED=$((FAILED + 1))
+  fi
+else
+  skip "gitleaks not installed — no secret scan ran.
+     Install: https://github.com/gitleaks/gitleaks"
+  record "secret scan" "SKIPPED"
+  WARNED=$((WARNED + 1))
+fi
+
+log ""
+info "[git status]"
+if in_git_repo; then
+  branch="$(current_branch)"
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]]; then
+    error "working tree has uncommitted changes:"
+    git -C "$REPO_ROOT" status --short | sed 's/^/       /' | head -20
+    record "git status" "FAIL"
+    FAILED=$((FAILED + 1))
+  else
+    ok "working tree is clean"
+    record "git status" "PASS"
+  fi
+  if [[ "$branch" =~ ^(issue|agent-system|integrate)/ ]]; then
+    ok "branch name follows the convention: $branch"
+  else
+    warn "branch '$branch' does not match issue/<n>-<slug>,
+     agent-system/<n>-<slug> or integrate/<topic>"
+    WARNED=$((WARNED + 1))
+  fi
+  if git -C "$REPO_ROOT" rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1; then
+    ahead="$(git -C "$REPO_ROOT" rev-list --count '@{upstream}..HEAD' 2>/dev/null || echo 0)"
+    [[ "$ahead" -gt 0 ]] && warn "$ahead commit(s) not yet pushed"
+  else
+    warn "branch has no upstream; push it before opening a Pull Request"
+    WARNED=$((WARNED + 1))
+  fi
+else
+  error "not a git repository"
+  record "git status" "FAIL"
+  FAILED=$((FAILED + 1))
+fi
+
+log ""
+info "Summary for issue #$ISSUE"
+index=0
+while [[ "$index" -lt "${#NAMES[@]}" ]]; do
+  printf '  %-26s %s\n' "${NAMES[$index]}" "${RESULTS[$index]}"
+  index=$((index + 1))
+done
+
+log ""
+if [[ "$FAILED" -gt 0 ]]; then
+  error "NOT_READY — $FAILED required check(s) failed."
+  log "     Fix the failures above, then run this again."
+  exit 1
+fi
+if [[ "$WARNED" -gt 0 ]]; then
+  warn "READY_WITH_WARNINGS — $WARNED warning(s). Read them before you open or merge."
+  log ""
+  log "Remember: a human reviews, approves and performs the merge."
+  exit 0
+fi
+ok "READY"
+log ""
+log "Remember: a human reviews, approves and performs the merge."

@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/agent-template/verification.schema.json",
+  "title": "Verification report frontmatter",
+  "description": "Validates the YAML frontmatter of work/ISSUE-<n>/verification.md. scripts/check-verification-freshness compares result_commit with the current branch head.",
+  "type": "object",
+  "required": [
+    "artifact",
+    "schema_version",
+    "issue",
+    "role",
+    "stage",
+    "skill",
+    "base_commit",
+    "result_commit",
+    "verdict",
+    "independence",
+    "acceptance_criteria",
+    "findings",
+    "checks"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "artifact": { "const": "verification" },
+    "schema_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+    "issue": { "type": "integer", "minimum": 1 },
+    "role": { "const": "verifier" },
+    "stage": { "const": "verify" },
+    "skill": { "type": "string", "minLength": 1 },
+    "base_commit": { "$ref": "#/$defs/commitOrUnknown" },
+    "result_commit": { "$ref": "#/$defs/commit" },
+    "branch": { "type": "string", "minLength": 1 },
+    "created": { "type": "string", "format": "date" },
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "human": { "type": "string", "minLength": 1 },
+        "tool": { "type": "string", "minLength": 1 }
+      }
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "PASS_WITH_FOLLOW_UP", "CHANGES_REQUIRED", "BLOCKED"]
+    },
+    "independence": {
+      "type": "object",
+      "required": ["fresh_context", "same_vendor_as_build"],
+      "additionalProperties": false,
+      "properties": {
+        "fresh_context": { "type": "boolean" },
+        "same_vendor_as_build": { "type": ["boolean", "string"], "enum": [true, false, "unknown"] },
+        "read_build_transcript": { "type": "boolean" }
+      }
+    },
+    "acceptance_criteria": {
+      "type": "object",
+      "required": ["total", "met"],
+      "additionalProperties": false,
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "met": { "type": "integer", "minimum": 0 },
+        "not_met": { "type": "integer", "minimum": 0 },
+        "not_assessable": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "findings": {
+      "type": "object",
+      "required": ["blocking", "major", "minor"],
+      "additionalProperties": false,
+      "properties": {
+        "blocking": { "type": "integer", "minimum": 0 },
+        "major": { "type": "integer", "minimum": 0 },
+        "minor": { "type": "integer", "minimum": 0 },
+        "nit": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["command", "result"],
+        "additionalProperties": false,
+        "properties": {
+          "command": { "type": "string", "minLength": 1 },
+          "result": { "type": "string", "enum": ["pass", "fail", "skipped", "not-run"] },
+          "notes": { "type": "string" }
+        }
+      }
+    },
+    "security_reviewed": { "type": "boolean" },
+    "accessibility_reviewed": { "type": ["boolean", "string"], "enum": [true, false, "not-applicable"] },
+    "follow_up_issues": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
+  },
+  "$defs": {
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "commitOrUnknown": { "type": "string", "pattern": "^([0-9a-f]{40}|UNKNOWN)$" }
+  }
+}

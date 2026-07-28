@@ -1,0 +1,118 @@
+# Security baseline.
+#
+# Everything here works on a public or private repository with no paid service
+# and no configured secrets. Steps that need a feature the repository may not
+# have enabled degrade to a warning rather than a permanent red cross — a
+# workflow that always fails in a fresh template teaches people to ignore it.
+
+name: Security
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  schedule:
+    # Weekly, so that a dormant repository still gets a secret scan.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: Secret detection
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for committed secrets
+        run: |
+          set -Eeuo pipefail
+          # Gitleaks is fetched as a release binary. If the download fails we
+          # fall back to a small pattern scan; either way the result is
+          # reported honestly.
+          version="8.18.4"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${version}/gitleaks_${version}_linux_x64.tar.gz"
+          if curl -fsSL "$url" -o /tmp/gitleaks.tar.gz 2>/dev/null; then
+            tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+            /tmp/gitleaks detect --no-banner --redact --source . --exit-code 1
+          else
+            echo "::warning::Could not download gitleaks; running the built-in pattern scan instead."
+            if grep -rInE '(-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{32,})' \
+                 --exclude-dir=.git . ; then
+              echo "::error::Possible committed secret. Rotate it, then remove it from history."
+              exit 1
+            fi
+            echo "No obvious secret material found."
+          fi
+
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: Review dependency changes
+        # Requires the Dependency Graph feature. On repositories where it is
+        # not enabled the action fails; continue-on-error keeps the template
+        # green while still surfacing the result.
+        continue-on-error: true
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: false
+
+  project-security:
+    name: Ecosystem security commands
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: Run the project's audit command, if configured
+        run: |
+          set -Eeuo pipefail
+          # Adopters: set SECURITY_CMD in project.env (for example
+          # "npm audit --audit-level=high" or "pip-audit").
+          if [[ -f project.env ]]; then
+            set -a; . ./project.env; set +a
+          fi
+          if [[ -n "${SECURITY_CMD:-}" ]]; then
+            echo "Running: $SECURITY_CMD"
+            eval "$SECURITY_CMD"
+          else
+            echo "SKIP: no SECURITY_CMD configured in project.env."
+            echo "This is expected in a fresh template and is not a pass."
+          fi
+
+# CodeQL is deliberately not enabled here.
+#
+# CodeQL needs a language matrix, and a generic template has no language: a
+# default configuration would fail on every fresh repository. Enable it when
+# your project has a language, either through
+#   Settings -> Code security -> Code scanning -> Default setup
+# (no workflow file needed), or by adding a codeql.yml with your languages.
+# See docs/github-setup.md -> "Code scanning".

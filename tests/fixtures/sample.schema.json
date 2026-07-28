@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fixture schema",
+  "description": "Exercises the JSON Schema keywords the real contracts rely on.",
+  "type": "object",
+  "required": ["artifact", "issue", "verdict", "commit", "checks"],
+  "additionalProperties": false,
+  "properties": {
+    "artifact": { "const": "fixture" },
+    "issue": { "type": "integer", "minimum": 1 },
+    "verdict": { "type": "string", "enum": ["PASS", "FAIL"] },
+    "commit": { "$ref": "#/$defs/commit" },
+    "created": { "type": "string", "format": "date" },
+    "tags": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["command", "result"],
+        "additionalProperties": false,
+        "properties": {
+          "command": { "type": "string", "minLength": 1 },
+          "result": { "type": "string", "enum": ["pass", "fail", "skipped", "not-run"] }
+        }
+      }
+    },
+    "nested": {
+      "type": "object",
+      "properties": {
+        "flag": { "type": "boolean" }
+      }
+    }
+  },
+  "$defs": {
+    "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+  }
+}

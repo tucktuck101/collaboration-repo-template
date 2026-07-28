@@ -1,0 +1,88 @@
+name: Research
+description: Investigate a technical question and recommend an approach.
+title: "research: "
+labels: ["type:research", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Research produces evidence and a recommendation. A human still decides.
+        If the outcome would be cross-cutting or hard to reverse, the next step
+        after this issue is an ADR.
+  - type: input
+    id: owner
+    attributes:
+      label: Human owner
+      placeholder: "@handle"
+    validations:
+      required: true
+  - type: textarea
+    id: question
+    attributes:
+      label: The question
+      description: One sentence. If it needs three, it is probably two questions.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it needs answering now
+      description: What is blocked, or what decision depends on it.
+    validations:
+      required: true
+  - type: textarea
+    id: criteria
+    attributes:
+      label: Decision criteria
+      description: >-
+        What makes one answer better than another, roughly in priority order —
+        correctness, fit, operating cost, reversibility, maintenance, licence,
+        security, accessibility.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: Licence, runtime, budget, team skills, timeline, existing ADRs.
+  - type: textarea
+    id: options
+    attributes:
+      label: Options to consider
+      description: >-
+        Any candidates you already have. "Do nothing" or "keep what we have"
+        must always be one of the options considered.
+      value: |
+        - Do nothing / keep the current approach
+        -
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      value: |
+        AC1. At least three options compared against the criteria, with sources.
+        AC2. A single recommendation, with its strongest counter-argument.
+        AC3. Reversal cost stated for each option.
+    validations:
+      required: true
+  - type: dropdown
+    id: timebox
+    attributes:
+      label: Timebox
+      options:
+        - "under an hour"
+        - "half a day"
+        - "one day"
+        - "longer — split it first"
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Likely architecture impact
+      options:
+        - "none"
+        - "minor"
+        - "material — expect an ADR"
+    validations:
+      required: true

@@ -1,0 +1,13 @@
+{
+  "artifact": "fixture",
+  "issue": 42,
+  "verdict": "PASS",
+  "commit": "8f1c2d3e4a5b60718293a4b5c6d7e8f90a1b2c3d",
+  "created": "2026-01-01",
+  "tags": ["one", "two"],
+  "checks": [
+    { "command": "./scripts/check", "result": "pass" },
+    { "command": "./scripts/test", "result": "not-run" }
+  ],
+  "nested": { "flag": true }
+}

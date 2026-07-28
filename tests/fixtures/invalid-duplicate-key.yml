@@ -1,0 +1,6 @@
+# A duplicate mapping key. Real YAML parsers vary; ours must reject it,
+# because in an agent manifest a silently dropped key is a policy that
+# quietly stops applying.
+name: first
+version: "0.1"
+name: second

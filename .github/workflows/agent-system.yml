@@ -1,0 +1,69 @@
+# Agent system — validate the collaboration machinery itself.
+#
+# Runs only when the agent system changes: instructions, skills, roles,
+# policies, contracts, templates, adapters, scripts or their tests.
+
+name: Agent system
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "AGENTS.md"
+      - ".agents/**"
+      - "CLAUDE.md"
+      - "GEMINI.md"
+      - ".cursor/**"
+      - ".github/copilot-instructions.md"
+      - "scripts/**"
+      - "tests/**"
+  pull_request:
+    paths:
+      - "AGENTS.md"
+      - ".agents/**"
+      - "CLAUDE.md"
+      - "GEMINI.md"
+      - ".cursor/**"
+      - ".github/copilot-instructions.md"
+      - "scripts/**"
+      - "tests/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-system-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate the agent system
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: Validate skills
+        run: ./scripts/validate-skills
+
+      - name: Validate manifest, roles, policies and schemas
+        run: ./scripts/validate-agent-config
+
+      - name: Check vendor-instruction drift
+        run: ./scripts/check-agent-instructions
+
+      - name: Run script tests
+        run: ./scripts/test --only-scripts
+
+      - name: Confirm no local bindings were committed
+        run: |
+          if git ls-files --error-unmatch .agents/local-bindings.yml >/dev/null 2>&1; then
+            echo "::error file=.agents/local-bindings.yml::Local bindings must never be committed."
+            exit 1
+          fi
+          echo "OK: .agents/local-bindings.yml is not tracked."

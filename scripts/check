@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+#
+# check — the full repository check. What CI runs, and what you run locally.
+
+set -Eeuo pipefail
+SCRIPT_NAME="check"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/check [--quick] [--no-project]
+
+Runs every repository check, in a predictable order:
+
+  Repository policy
+    1. validate-agent-config     manifest, roles, policies, schemas, templates
+    2. validate-skills           skill frontmatter and required sections
+    3. check-agent-instructions  vendor shims match their adapters
+
+  Project quality (SKIP unless the project configures the command)
+    4. format --check
+    5. lint                      includes ShellCheck over scripts/
+    6. typecheck
+    7. test                      project tests plus this repo's script tests
+    8. build
+
+Each step prints OK, SKIP or FAIL. A SKIP is never counted as a pass. The
+summary at the end lists every step and its result.
+
+Options:
+  --quick        Repository-policy checks only (steps 1-3)
+  --no-project   Same as --quick, but also runs the script tests
+  -h, --help     Show this help
+
+Exit status: 0 if nothing failed, 1 otherwise.
+EOF
+}
+
+QUICK=0
+NO_PROJECT=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quick) QUICK=1; shift ;;
+    --no-project) NO_PROJECT=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+STEP_NAMES=()
+STEP_RESULTS=()
+FAILED=0
+
+run_step() {
+  local label="$1"; shift
+  log ""
+  info "[$label]"
+  local output status
+  # A failing step is expected here and must not fire the ERR trap, which bash
+  # runs even under `set +e`.
+  set +e; trap - ERR
+  output="$("$@" 2>&1)"
+  status=$?
+  trap 'on_error $LINENO' ERR; set -e
+  printf '%s\n' "$output"
+  STEP_NAMES+=("$label")
+  if [[ "$status" -eq 0 ]]; then
+    if printf '%s' "$output" | grep -q '^SKIP\|SKIP '; then
+      STEP_RESULTS+=("SKIP/OK")
+    else
+      STEP_RESULTS+=("OK")
+    fi
+  else
+    STEP_RESULTS+=("FAIL")
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+S="$REPO_ROOT/scripts"
+
+run_step "validate-agent-config"    "$S/validate-agent-config"
+run_step "validate-skills"          "$S/validate-skills"
+run_step "check-agent-instructions" "$S/check-agent-instructions"
+
+if [[ "$QUICK" -eq 1 ]]; then
+  :
+elif [[ "$NO_PROJECT" -eq 1 ]]; then
+  run_step "test (scripts only)" "$S/test" --only-scripts
+else
+  run_step "format --check" "$S/format" --check
+  run_step "lint"           "$S/lint"
+  run_step "typecheck"      "$S/typecheck"
+  run_step "test"           "$S/test"
+  run_step "build"          "$S/build"
+fi
+
+log ""
+info "Summary"
+index=0
+while [[ "$index" -lt "${#STEP_NAMES[@]}" ]]; do
+  printf '  %-28s %s\n' "${STEP_NAMES[$index]}" "${STEP_RESULTS[$index]}"
+  index=$((index + 1))
+done
+
+log ""
+if [[ "$FAILED" -gt 0 ]]; then
+  error "$FAILED step(s) failed."
+  exit 1
+fi
+ok "All checks passed. Steps marked SKIP/OK contain at least one skipped
+     sub-step — configure project.env to turn those into real checks."

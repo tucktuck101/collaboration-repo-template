@@ -1,0 +1,169 @@
+# Task policy — check that a Pull Request carries the artefacts it should.
+#
+# Design note: this workflow only *fails* on things it can determine reliably
+# from the repository and the Pull Request payload. Everything it cannot check
+# without guessing is reported as a warning annotation and documented as a
+# manual requirement in CONTRIBUTING.md and docs/github-setup.md. A brittle
+# policy check teaches people to ignore policy checks.
+#
+# It reads the event payload only; no tokens, no secrets, no API writes.
+
+name: Task policy
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: task-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    name: Artefact and linkage policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    env:
+      PR_TITLE: ${{ github.event.pull_request.title }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+      PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out the repository
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the linked issue
+        id: issue
+        run: |
+          set -Eeuo pipefail
+          number=""
+          # Branch names are the most reliable signal: issue/42-slug
+          if [[ "$PR_BRANCH" =~ ^(issue|agent-system)/([0-9]+)- ]]; then
+            number="${BASH_REMATCH[2]}"
+          fi
+          # Otherwise look for a closing keyword in the body.
+          if [[ -z "$number" ]]; then
+            number="$(printf '%s' "$PR_BODY" \
+              | grep -oiE '(clos(e|es|ed)|fix(es|ed)?|resolv(e|es|ed))[[:space:]]+#[0-9]+' \
+              | head -1 | grep -oE '[0-9]+' || true)"
+          fi
+          if [[ -z "$number" ]]; then
+            echo "::error::This Pull Request does not reference an issue. Use a branch named issue/<number>-<slug>, or write 'Closes #<number>' in the description. Every implementation task has an issue (AGENTS.md section 6)."
+            exit 1
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "Linked issue: #$number"
+
+      - name: Validate task artefacts
+        env:
+          ISSUE: ${{ steps.issue.outputs.number }}
+        run: |
+          set -Eeuo pipefail
+          dir="work/ISSUE-$ISSUE"
+          if [[ ! -d "$dir" ]]; then
+            echo "::warning::No $dir directory. Create it with ./scripts/task-create --issue $ISSUE. Artefacts are required by the definition of done; this is a warning because some changes (for example a first-run setup) legitimately precede them."
+            exit 0
+          fi
+          missing=0
+          for artefact in task.yml plan.md build-handoff.md verification.md; do
+            if [[ ! -f "$dir/$artefact" ]]; then
+              echo "::warning file=$dir::Missing $artefact"
+              missing=$((missing + 1))
+            fi
+          done
+          if [[ "$missing" -gt 0 ]]; then
+            echo "$missing artefact(s) missing; validating what exists."
+          fi
+          # Validate whatever is present. Schema and section errors are hard
+          # failures: a malformed artefact is worse than a missing one.
+          ./scripts/task-validate --issue "$ISSUE"
+
+      - name: Check scope
+        env:
+          ISSUE: ${{ steps.issue.outputs.number }}
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f "work/ISSUE-$ISSUE/task.yml" ]]; then
+            echo "::notice::No task.yml; skipping the scope check."
+            exit 0
+          fi
+          ./scripts/check-scope --issue "$ISSUE" --base "$BASE_SHA"
+
+      - name: Check verification freshness
+        env:
+          ISSUE: ${{ steps.issue.outputs.number }}
+        run: |
+          set -Eeuo pipefail
+          if [[ ! -f "work/ISSUE-$ISSUE/verification.md" ]]; then
+            echo "::warning::No verification report yet. An independent verification is required before merge (AGENTS.md section 9)."
+            exit 0
+          fi
+          if ./scripts/check-verification-freshness --issue "$ISSUE" --head "$HEAD_SHA"; then
+            echo "Verification is current."
+          else
+            echo "::error::The verification does not apply to the current head commit. Reverify before merging."
+            exit 1
+          fi
+
+      - name: Check the Pull Request description
+        run: |
+          set -Eeuo pipefail
+          problems=0
+          require_section() {
+            if ! printf '%s' "$PR_BODY" | grep -qiF "$1"; then
+              echo "::warning::The Pull Request description has no '$1' section. Use the template in .github/PULL_REQUEST_TEMPLATE.md."
+              problems=$((problems + 1))
+            fi
+          }
+          if [[ -z "${PR_BODY// }" ]]; then
+            echo "::error::The Pull Request description is empty. Fill in the template."
+            exit 1
+          fi
+          require_section "User-visible outcome"
+          require_section "Agent-assisted stages"
+          require_section "Verification checklist"
+          require_section "Why this implementation"
+          # The owner line is the one hard requirement: someone must be accountable.
+          if ! printf '%s' "$PR_BODY" | grep -qE 'Human owner:\s*@[A-Za-z0-9_-]+'; then
+            echo "::error::No human owner named. Add 'Human owner: @handle' — a person is accountable for every merged change."
+            exit 1
+          fi
+          echo "$problems template section warning(s)."
+
+      - name: Check agent-system labelling
+        run: |
+          set -Eeuo pipefail
+          changed="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+          agent_system=0
+          product=0
+          while IFS= read -r file; do
+            [[ -n "$file" ]] || continue
+            case "$file" in
+              AGENTS.md|.agents/*|.github/*|scripts/*|CLAUDE.md|GEMINI.md|.cursor/*)
+                agent_system=1 ;;
+              work/*|docs/*|*.md) ;;
+              *) product=1 ;;
+            esac
+          done <<< "$changed"
+          if [[ "$agent_system" -eq 1 && "$product" -eq 1 ]]; then
+            echo "::error::This Pull Request mixes agent-system changes with product changes. Split them: agent-system work uses its own issue and branch (AGENTS.md section 13)."
+            exit 1
+          fi
+          if [[ "$agent_system" -eq 1 ]]; then
+            if [[ ",$PR_LABELS," == *",type:agent-system,"* ]]; then
+              echo "Labelled type:agent-system."
+            else
+              echo "::warning::This Pull Request changes the agent system but is not labelled 'type:agent-system'."
+            fi
+          fi

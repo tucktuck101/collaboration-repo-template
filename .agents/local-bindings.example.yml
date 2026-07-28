@@ -1,0 +1,71 @@
+# Example local bindings — copy to `.agents/local-bindings.yml`.
+#
+#   cp .agents/local-bindings.example.yml .agents/local-bindings.yml
+#
+# The real file is git-ignored on purpose. It records which coding agent *you*
+# happen to use for each stage on *your* machine. It is a personal preference
+# file, not shared policy: nothing in the repository's workflow may depend on
+# it, and no script requires it to exist.
+#
+# Rules:
+#   * Do not name specific models here — describe the capability you want and
+#     let each person pick a model that meets it.
+#   * Do not put API keys, tokens or endpoints in this file. Use your vendor's
+#     own credential store.
+#   * Never commit `.agents/local-bindings.yml`.
+#     `./scripts/validate-agent-config` fails if it is tracked by Git.
+
+version: "0.1"
+
+operator:
+  # Free text, for your own notes. Not used by any script.
+  name: "<YOUR NAME>"
+
+# Capability profiles describe what a stage needs, not who provides it.
+profiles:
+  deep-reasoning:
+    description: Careful multi-step reasoning over a large codebase.
+    context: large
+    tools: [read, search]
+  implementation:
+    description: Reliable multi-file editing with test execution.
+    context: medium
+    tools: [read, search, edit, run]
+  independent-review:
+    description: Skeptical review with no memory of how the code was written.
+    context: medium
+    tools: [read, search, run]
+    must_differ_from: build      # do not verify with the tool that built it
+
+# Bind each stage to a vendor you have installed and a capability profile.
+# Supported vendor identifiers are the adapters in `.agents/adapters/`.
+bindings:
+  plan:
+    vendor: claude-code
+    profile: deep-reasoning
+    mode: read-only
+  build:
+    vendor: codex
+    profile: implementation
+    mode: workspace-write
+    worktree: .worktrees/issue-<n>-build
+  verify:
+    vendor: gemini-cli
+    profile: independent-review
+    mode: read-only
+    worktree: .worktrees/issue-<n>-verify
+  address-review:
+    vendor: cursor
+    profile: implementation
+    mode: workspace-write
+  integrate:
+    vendor: claude-code
+    profile: implementation
+    mode: workspace-write
+
+# Optional local preferences. Scripts ignore anything they do not understand.
+preferences:
+  # Warn (locally, in your own notes) if build and verify use the same vendor.
+  enforce_verifier_independence: true
+  # Where worktrees are created; must stay inside the git-ignored directory.
+  worktree_root: .worktrees

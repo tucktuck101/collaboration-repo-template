@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+#
+# format — apply the project's code formatter, if one is configured.
+
+set -Eeuo pipefail
+SCRIPT_NAME="format"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/format [--check]
+
+Runs the project's formatter. This template is language-neutral, so the command
+comes from (in order):
+
+  1. FORMAT_CMD in project.env          (FORMAT_CHECK_CMD for --check)
+  2. a "format" script in package.json
+  3. a "format" target in the Makefile
+
+If none is configured, the script prints SKIP and exits 0. It never claims a
+check passed that did not run.
+
+Options:
+  --check      Verify formatting without writing files. Uses FORMAT_CHECK_CMD
+               when set; otherwise reports SKIP rather than guessing.
+  -h, --help   Show this help
+EOF
+}
+
+MODE="write"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) MODE="check"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+if [[ "$MODE" == "check" ]]; then
+  load_project_env
+  if [[ -n "${FORMAT_CHECK_CMD:-}" ]]; then
+    info "format --check: $FORMAT_CHECK_CMD"
+    if ( cd "$REPO_ROOT" && eval "$FORMAT_CHECK_CMD" ); then
+      ok "formatting is clean"
+      exit 0
+    fi
+    error "formatting check failed: $FORMAT_CHECK_CMD"
+    exit 1
+  fi
+  skip "format --check: set FORMAT_CHECK_CMD in project.env to enable a
+     non-writing formatting check (for example: prettier --check .)"
+  exit 0
+fi
+
+run_project_stage format "format"

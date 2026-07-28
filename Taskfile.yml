@@ -1,0 +1,139 @@
+# Taskfile — a convenience layer over scripts/.
+#
+# The scripts are canonical. Everything here is a one-line wrapper; if a task
+# ever grows logic of its own, that logic belongs in a script instead, so that
+# humans, agents and CI all run the same thing.
+#
+# Install: https://taskfile.dev/  (optional — nothing requires it)
+# Usage:   task check
+#          task task:create -- 42
+#
+# Arguments after `--` are available as {{.CLI_ARGS}}.
+
+version: "3"
+
+silent: true
+
+tasks:
+  default:
+    desc: List the available tasks
+    cmds:
+      - task --list
+
+  # --- environment ---------------------------------------------------------
+  bootstrap:
+    desc: Prepare a local environment (idempotent)
+    cmds:
+      - ./scripts/bootstrap {{.CLI_ARGS}}
+
+  doctor:
+    desc: Diagnose tools, configuration and instruction drift
+    cmds:
+      - ./scripts/doctor {{.CLI_ARGS}}
+
+  # --- quality -------------------------------------------------------------
+  check:
+    desc: Run the full repository check (what CI runs)
+    cmds:
+      - ./scripts/check {{.CLI_ARGS}}
+
+  format:
+    desc: Apply the project formatter, if configured
+    cmds:
+      - ./scripts/format {{.CLI_ARGS}}
+
+  lint:
+    desc: Lint the project, and ShellCheck the repository scripts
+    cmds:
+      - ./scripts/lint {{.CLI_ARGS}}
+
+  typecheck:
+    desc: Type check the project, if configured
+    cmds:
+      - ./scripts/typecheck {{.CLI_ARGS}}
+
+  test:
+    desc: Run project tests and this repository's script tests
+    cmds:
+      - ./scripts/test {{.CLI_ARGS}}
+
+  build:
+    desc: Build the project, if configured
+    cmds:
+      - ./scripts/build {{.CLI_ARGS}}
+
+  # --- issue artefacts -----------------------------------------------------
+  task:create:
+    desc: "Scaffold work/ISSUE-<n>/ — usage: task task:create -- 42"
+    cmds:
+      - ./scripts/task-create --issue {{.CLI_ARGS}}
+
+  task:validate:
+    desc: "Validate an issue's artefacts — usage: task task:validate -- 42"
+    cmds:
+      - ./scripts/task-validate --issue {{.CLI_ARGS}}
+
+  task:scope:
+    desc: "Compare the diff with the declared scope — usage: task task:scope -- 42"
+    cmds:
+      - ./scripts/check-scope --issue {{.CLI_ARGS}}
+
+  # --- context packs -------------------------------------------------------
+  context:plan:
+    desc: "Context pack for the planner — usage: task context:plan -- 42"
+    cmds:
+      - ./scripts/context-pack --issue {{.CLI_ARGS}} --role planner
+
+  context:build:
+    desc: "Context pack for the builder — usage: task context:build -- 42"
+    cmds:
+      - ./scripts/context-pack --issue {{.CLI_ARGS}} --role builder
+
+  context:verify:
+    desc: "Context pack for the verifier — usage: task context:verify -- 42"
+    cmds:
+      - ./scripts/context-pack --issue {{.CLI_ARGS}} --role verifier
+
+  # --- worktrees -----------------------------------------------------------
+  worktree:build:
+    desc: "Create a build worktree — usage: task worktree:build -- 42"
+    cmds:
+      - ./scripts/worktree-create --issue {{.CLI_ARGS}} --role build
+
+  worktree:verify:
+    desc: "Create a detached verify worktree — usage: task worktree:verify -- 42"
+    cmds:
+      - ./scripts/worktree-create --issue {{.CLI_ARGS}} --role verify
+
+  worktree:list:
+    desc: List every worktree, with branch and clean/dirty state
+    cmds:
+      - ./scripts/worktree-list
+
+  # --- pre-flight ----------------------------------------------------------
+  pr:ready:
+    desc: "READY / READY_WITH_WARNINGS / NOT_READY — usage: task pr:ready -- 42"
+    cmds:
+      - ./scripts/pr-ready --issue {{.CLI_ARGS}}
+
+  verify:fresh:
+    desc: "Is the verification current? — usage: task verify:fresh -- 42"
+    cmds:
+      - ./scripts/check-verification-freshness --issue {{.CLI_ARGS}}
+
+  # --- agent system --------------------------------------------------------
+  agents:validate:
+    desc: Validate skills, manifest, roles, policies and schemas
+    cmds:
+      - ./scripts/validate-skills
+      - ./scripts/validate-agent-config
+
+  agents:sync:
+    desc: Regenerate the vendor instruction shims
+    cmds:
+      - ./scripts/sync-agent-instructions
+
+  agents:drift:
+    desc: Fail if a generated vendor shim has drifted
+    cmds:
+      - ./scripts/check-agent-instructions

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/agent-template/plan.schema.json",
+  "title": "Issue plan frontmatter",
+  "description": "Validates the YAML frontmatter of work/ISSUE-<n>/plan.md. The plan's narrative sections are checked by scripts/task-validate, not by this schema.",
+  "type": "object",
+  "required": [
+    "artifact",
+    "schema_version",
+    "issue",
+    "role",
+    "stage",
+    "skill",
+    "base_commit",
+    "approval",
+    "architecture_impact",
+    "security_impact"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "artifact": { "const": "plan" },
+    "schema_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+    "issue": { "type": "integer", "minimum": 1 },
+    "role": { "const": "planner" },
+    "stage": { "const": "plan" },
+    "skill": { "type": "string", "minLength": 1 },
+    "base_commit": { "$ref": "#/$defs/commitOrUnknown" },
+    "base_branch": { "type": "string", "minLength": 1 },
+    "created": { "type": "string", "format": "date" },
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Who produced this artefact: the accountable human, and the tool they operated.",
+      "properties": {
+        "human": { "type": "string", "minLength": 1 },
+        "tool": { "type": "string", "minLength": 1 }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "required": ["state"],
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["pending", "approved", "changes-requested", "rejected"]
+        },
+        "approver": { "type": ["string", "null"] },
+        "date": { "type": ["string", "null"], "format": "date" },
+        "notes": { "type": ["string", "null"] }
+      }
+    },
+    "architecture_impact": { "type": "string", "enum": ["none", "minor", "material"] },
+    "security_impact": { "type": "string", "enum": ["none", "review-required"] },
+    "adr_required": { "type": "boolean" },
+    "planned_paths": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Files the build is expected to touch. Compared with the real diff by scripts/check-scope."
+    },
+    "verification_commands": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "open_questions": { "type": "integer", "minimum": 0 },
+    "estimated_size": { "type": "string", "enum": ["xs", "s", "m", "l"] }
+  },
+  "$defs": {
+    "commitOrUnknown": { "type": "string", "pattern": "^([0-9a-f]{40}|UNKNOWN)$" }
+  }
+}

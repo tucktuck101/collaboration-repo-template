@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# worktree-list — show every worktree, its branch, and whether it is dirty.
+
+set -Eeuo pipefail
+SCRIPT_NAME="worktree-list"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/worktree-list [--porcelain]
+
+Lists every Git worktree for this repository with:
+
+  path, branch (or DETACHED), head commit, clean/dirty state, and the issue and
+  role inferred from the directory name.
+
+Options:
+  --porcelain  Tab-separated output for scripts: path, branch, head, state
+  -h, --help   Show this help
+EOF
+}
+
+PORCELAIN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --porcelain) PORCELAIN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+in_git_repo || die "not a git repository."
+
+worktree_state() {
+  local path="$1"
+  if [[ ! -d "$path" ]]; then printf 'MISSING\n'; return 0; fi
+  if [[ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]]; then
+    printf 'dirty\n'
+  else
+    printf 'clean\n'
+  fi
+}
+
+infer_label() {
+  local base
+  base="$(basename "$1")"
+  if [[ "$base" =~ ^issue-([0-9]+)-([a-z]+)$ ]]; then
+    printf 'issue #%s, role %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+  else
+    printf -- '-\n'
+  fi
+}
+
+path=""; branch=""; head=""
+count=0
+
+flush() {
+  [[ -n "$path" ]] || return 0
+  local state label display
+  state="$(worktree_state "$path")"
+  label="$(infer_label "$path")"
+  display="${branch:-DETACHED}"
+  if [[ "$PORCELAIN" -eq 1 ]]; then
+    printf '%s\t%s\t%s\t%s\n' "$path" "$display" "${head:0:12}" "$state"
+  else
+    printf '%s\n' "$path"
+    printf '    branch: %-40s head: %s\n' "$display" "${head:0:12}"
+    printf '    state:  %-40s %s\n' "$state" "$label"
+    printf '\n'
+  fi
+  count=$((count + 1))
+  path=""; branch=""; head=""
+}
+
+while IFS= read -r line; do
+  case "$line" in
+    "worktree "*) flush; path="${line#worktree }" ;;
+    "HEAD "*)     head="${line#HEAD }" ;;
+    "branch "*)   branch="${line#branch refs/heads/}" ;;
+    "detached")   branch="" ;;
+  esac
+done < <(git -C "$REPO_ROOT" worktree list --porcelain)
+flush
+
+if [[ "$PORCELAIN" -eq 0 ]]; then
+  info "$count worktree(s)."
+  log "Create one with:  ./scripts/worktree-create --issue <n> --role build"
+  log "Remove one with:  ./scripts/worktree-remove --issue <n> --role build"
+fi

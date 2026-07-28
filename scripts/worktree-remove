@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+#
+# worktree-remove — remove a stage worktree, safely.
+#
+# A dirty worktree is never removed without --force or an explicit yes: it may
+# hold the only copy of an agent's work.
+
+set -Eeuo pipefail
+SCRIPT_NAME="worktree-remove"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/worktree-remove --issue <number> --role <role> [options]
+       ./scripts/worktree-remove --path <path> [options]
+
+Removes a worktree created by ./scripts/worktree-create.
+
+Safety:
+  * refuses if the worktree has uncommitted changes, unless --force
+  * refuses if the worktree has commits not present on any other ref, unless
+    --force
+  * never deletes the branch unless --delete-branch is given
+  * never touches the main working tree
+
+Options:
+  --issue <number>    Issue number
+  --role <role>       build | verify | integrate
+  --path <path>       Remove this worktree path instead
+  --delete-branch     Also delete the branch, if it is fully merged
+  --force             Remove even if dirty (destructive)
+  -y, --yes           Do not prompt
+  -h, --help          Show this help
+EOF
+}
+
+ISSUE=""; ROLE=""; TARGET=""; FORCE=0; DELETE_BRANCH=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --role) ROLE="${2:-}"; shift 2 ;;
+    --path) TARGET="${2:-}"; shift 2 ;;
+    --delete-branch) DELETE_BRANCH=1; shift ;;
+    --force) FORCE=1; shift ;;
+    -y|--yes) ASSUME_YES=1; export ASSUME_YES; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+in_git_repo || die "not a git repository."
+
+if [[ -z "$TARGET" ]]; then
+  ISSUE="$(validate_issue_number "$ISSUE")"
+  [[ -n "$ROLE" ]] || die "a role is required (--role build|verify|integrate), or use --path"
+  case "$ROLE" in
+    build|verify|integrate) ;;
+    *) die "invalid role '$ROLE': expected build, verify or integrate" ;;
+  esac
+  TARGET="${WORKTREE_ROOT:-$REPO_ROOT/.worktrees}/issue-${ISSUE}-${ROLE}"
+fi
+
+[[ -e "$TARGET" ]] || die "no such worktree: $TARGET
+     List worktrees with: ./scripts/worktree-list"
+
+# Compare physical paths: git reports resolved paths, and on macOS /tmp and
+# /var are symlinks, so a logical path would never match.
+TARGET="$(cd "$TARGET" && pwd -P)"
+MAIN_TREE="$(cd "$(git -C "$REPO_ROOT" rev-parse --show-toplevel)" && pwd -P)"
+if [[ "$TARGET" == "$MAIN_TREE" ]]; then
+  die "refusing to remove the main working tree: $TARGET"
+fi
+if ! git -C "$REPO_ROOT" worktree list --porcelain | grep -qx "worktree $TARGET"; then
+  die "$TARGET is not a registered worktree of this repository"
+fi
+
+BRANCH="$(git -C "$TARGET" rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
+DIRTY="$(git -C "$TARGET" status --porcelain 2>/dev/null || true)"
+
+if [[ -n "$DIRTY" ]]; then
+  warn "worktree has uncommitted changes:"
+  printf '%s\n' "$DIRTY" | sed 's/^/       /' | head -20
+  if [[ "$FORCE" -eq 0 ]]; then
+    die "refusing to remove a dirty worktree. Commit the work, or re-run with --force
+     (which discards the changes above)."
+  fi
+  confirm "Discard the uncommitted changes above and remove $TARGET?" \
+    || die "aborted; nothing was removed"
+fi
+
+if [[ "$BRANCH" != "HEAD" && "$FORCE" -eq 0 ]]; then
+  base="$(default_base_branch)"
+  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$base" \
+     && ! git -C "$REPO_ROOT" merge-base --is-ancestor "$BRANCH" "$base" 2>/dev/null; then
+    warn "branch '$BRANCH' has commits that are not in '$base'.
+     The branch is kept; only the worktree directory is removed."
+  fi
+fi
+
+info "removing worktree $TARGET"
+if [[ "$FORCE" -eq 1 ]]; then
+  git -C "$REPO_ROOT" worktree remove --force "$TARGET"
+else
+  git -C "$REPO_ROOT" worktree remove "$TARGET"
+fi
+git -C "$REPO_ROOT" worktree prune
+ok "worktree removed"
+
+if [[ "$DELETE_BRANCH" -eq 1 && "$BRANCH" != "HEAD" ]]; then
+  if git -C "$REPO_ROOT" branch -d "$BRANCH" 2>/dev/null; then
+    ok "branch '$BRANCH' deleted (it was fully merged)"
+  else
+    warn "branch '$BRANCH' was NOT deleted: it is not fully merged.
+     Delete it deliberately with: git branch -D $BRANCH"
+  fi
+elif [[ "$BRANCH" != "HEAD" ]]; then
+  log "Branch '$BRANCH' still exists. Delete it with --delete-branch when merged."
+fi

@@ -1,0 +1,56 @@
+name: integrator
+summary: >-
+  Combines two or more independently approved branches, surfaces textual and
+  semantic conflicts, and hands a clean result back to humans for merge.
+
+access: write-integration
+
+scope:
+  branch: integrate/<date>-<short-topic>
+  worktree: .worktrees/integrate-<short-topic>
+  writes:
+    - conflict resolutions on the integration branch
+    - work/integration/<date>-<short-topic>-notes.md
+
+preconditions:
+  - every input branch has a verification verdict of PASS or PASS_WITH_FOLLOW_UP
+  - every input branch's verification matches that branch's head
+  - a human has asked for the integration and named the branches
+
+reads:
+  - AGENTS.md
+  - each issue's task.yml, plan.md and verification.md
+  - the diffs of every input branch
+  - docs/architecture.md
+
+must:
+  - integrate onto a fresh branch cut from the current base branch
+  - record the exact base commit and every input branch head SHA
+  - identify semantic conflicts, not only textual ones — duplicated logic,
+    incompatible assumptions, competing migrations, contradictory config
+  - run the complete repository check after integrating
+  - list every conflict resolution and who decided it
+
+may_not:
+  - merge a Pull Request or push to the base branch
+  - silently redesign, refactor or "improve" completed work
+  - drop a change from an input branch without recording it
+  - resolve a semantic conflict that needs a product decision — escalate
+
+skills:
+  - integrate-branches
+
+outputs:
+  artifact: work/integration/<date>-<short-topic>-notes.md
+  handoff: the standard handoff block from AGENTS.md section 16
+
+escalate_when:
+  - two branches make incompatible assumptions about behaviour or data
+  - resolving a conflict would change agreed behaviour
+  - the combined result fails checks that each branch passed alone
+  - reverification of a combined change is required
+
+done_when:
+  - the integration branch builds and ./scripts/check passes
+  - every conflict and resolution is recorded
+  - a human has been told which issues need reverification

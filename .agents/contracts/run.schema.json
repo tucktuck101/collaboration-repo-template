@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/agent-template/run.schema.json",
+  "title": "Agent run record",
+  "description": "A minimal, honest record of one agent stage: which role ran, against which commits, with which outcome. Used for retrospective frontmatter and for any other stage that needs a record. This is deliberately NOT a transcript store: no prompts, no chat logs, no model identifiers required.",
+  "type": "object",
+  "required": ["artifact", "schema_version", "issue", "stage", "role", "outcome"],
+  "additionalProperties": false,
+  "properties": {
+    "artifact": { "type": "string", "enum": ["run", "retrospective", "integration-notes"] },
+    "schema_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+$" },
+    "issue": { "type": "integer", "minimum": 1 },
+    "stage": {
+      "type": "string",
+      "enum": [
+        "orient",
+        "refine",
+        "decompose",
+        "research",
+        "plan",
+        "build",
+        "verify",
+        "address-review",
+        "integrate",
+        "document",
+        "security-review",
+        "architecture-decision",
+        "retrospective"
+      ]
+    },
+    "role": {
+      "type": "string",
+      "enum": ["planner", "builder", "verifier", "integrator", "process-maintainer", "human"]
+    },
+    "skill": { "type": "string", "minLength": 1 },
+    "created": { "type": "string", "format": "date" },
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "human": { "type": "string", "minLength": 1 },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Vendor identifier such as an adapter name. Do not record a model identifier; the workflow must not depend on one."
+        }
+      }
+    },
+    "base_commit": { "$ref": "#/$defs/commitOrUnknown" },
+    "result_commit": { "$ref": "#/$defs/commitOrNone" },
+    "outcome": { "type": "string", "enum": ["COMPLETE", "PARTIAL", "BLOCKED"] },
+    "artefacts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "commands": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "human_interventions": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many times a human had to correct, unblock or redirect the stage."
+    },
+    "rework_cycles": { "type": "integer", "minimum": 0 },
+    "improvement": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The single specific change this retrospective proposes.",
+      "properties": {
+        "target": {
+          "type": "string",
+          "enum": ["skill", "script", "template", "instruction", "workflow", "policy", "none"]
+        },
+        "path": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 5 },
+        "issue": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
+    "notes": { "type": "string" }
+  },
+  "$defs": {
+    "commitOrUnknown": { "type": "string", "pattern": "^([0-9a-f]{40}|UNKNOWN)$" },
+    "commitOrNone": { "type": "string", "pattern": "^([0-9a-f]{40}|NONE|UNKNOWN)$" }
+  }
+}

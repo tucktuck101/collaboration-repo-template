@@ -1,0 +1,114 @@
+# Permission boundaries for agent stages.
+#
+# This file is the machine-readable companion to AGENTS.md section 12.
+# Scripts read it; humans review it. When the two disagree, AGENTS.md wins and
+# this file must be corrected through an agent-system issue.
+
+version: "0.1"
+
+defaults:
+  network: restricted        # documented package registries and documentation only
+  installs: ask-first        # prefer project-local installation
+  secrets: never             # never read, print, copy or commit secrets
+  outside_repository: never  # do not touch files outside the working tree
+  destructive_git: never     # no force-push, no history rewrite, no branch deletion
+  github_settings: never     # settings, rulesets, secrets and permissions are human-only
+  merge: never               # agents never merge or approve Pull Requests
+
+filesystem:
+  never_write:
+    - .git/**
+    - .agents/local-bindings.yml
+    - .env
+    - .env.*
+    - "**/*.pem"
+    - "**/*.key"
+  never_read_and_echo:
+    - .env
+    - .env.*
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/secrets.*"
+  agent_system_paths:          # require an agent-system issue and Pull Request
+    - AGENTS.md
+    - .agents/**
+    - .github/**
+    - scripts/**
+    - docs/architecture.md
+    - docs/decisions/**
+
+commands:
+  allowed_without_asking:
+    - ./scripts/*
+    - git status
+    - git diff
+    - git log
+    - git show
+    - git rev-parse
+    - git worktree list
+  ask_first:
+    - any package manager install or update
+    - any command that writes outside the repository
+    - any command that reaches the network beyond package registries and docs
+    - git commit on a branch the agent does not own
+  forbidden:
+    - git push --force / --force-with-lease on shared branches
+    - git rebase or git filter-branch on published history
+    - git branch -D / git push --delete on branches the agent does not own
+    - gh pr merge, gh pr review --approve, gh pr close
+    - gh repo edit, gh api on settings, rulesets, secrets or collaborators
+    - anything that disables, skips or excludes a test, lint rule or security scan
+
+roles:
+  planner:
+    access: read-only
+    write_allow:
+      - work/ISSUE-<n>/plan.md
+    git_write: false
+  builder:
+    access: write-scoped
+    write_allow:
+      - task scope.allowed_paths
+      - work/ISSUE-<n>/build-handoff.md
+    git_write: true
+    git_scope: own issue branch, own worktree
+  verifier:
+    access: read-only
+    write_allow:
+      - work/ISSUE-<n>/verification.md
+    git_write: false
+  integrator:
+    access: write-integration
+    write_allow:
+      - integrate/<date>-<topic> branch
+      - work/integration/**
+    git_write: true
+    git_scope: integration branch only
+  process-maintainer:
+    access: write-agent-system
+    write_allow:
+      - AGENTS.md
+      - .agents/**
+      - scripts/**
+      - tests/**
+      - .github/**
+      - docs/**
+      - Taskfile.yml
+    git_write: true
+    git_scope: agent-system/<n>-<slug> branch only
+
+enforcement:
+  automated:
+    - scripts/check-scope             # changed paths vs task and plan scope
+    - scripts/validate-agent-config   # no committed local bindings, config integrity
+    - .github/workflows/task-policy.yml
+    - .github/workflows/agent-system.yml
+    - branch protection and CODEOWNERS (configured manually, see docs/github-setup.md)
+  manual:
+    - human review of every Pull Request
+    - human approval of plans, ADRs and merges
+  note: >-
+    These boundaries are contracts, not a sandbox. A determined or
+    misconfigured agent can exceed them. Pair them with the vendor's own
+    sandbox and approval settings, least-privilege tokens, and branch
+    protection.

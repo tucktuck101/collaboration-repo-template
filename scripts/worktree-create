@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+#
+# worktree-create — create an isolated worktree for one agent stage.
+#
+# One write agent per branch (rule 5 in .agents/policies/branching.md). Git
+# enforces that a branch is checked out in only one worktree; this script
+# fails early with a readable message instead of a Git error.
+
+set -Eeuo pipefail
+SCRIPT_NAME="worktree-create"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/worktree-create --issue <number> --role <role> [options]
+
+Creates .worktrees/issue-<number>-<role> for one stage.
+
+Roles:
+  build      checks out (creating if needed) issue/<number>-<slug>
+  verify     DETACHED at a specific commit — a verifier cannot advance a branch
+  integrate  checks out (creating if needed) an integration branch
+
+Options:
+  --issue <number>   Issue number (required)
+  --role <role>      build | verify | integrate (required)
+  --slug <text>      Branch slug; default "issue-<number>"
+  --branch <name>    Full branch name; overrides --slug
+  --base <branch>    Base branch for a new branch; default origin HEAD or main
+  --commit <sha>     Commit for a verify worktree; default the branch head
+  --no-fetch         Do not contact the remote
+  -h, --help         Show this help
+
+Examples:
+  ./scripts/worktree-create --issue 42 --role build --slug export-project
+  ./scripts/worktree-create --issue 42 --role verify --commit 8f1c2d3...
+EOF
+}
+
+ISSUE=""; ROLE=""; SLUG=""; BRANCH=""; BASE=""; COMMIT=""; FETCH=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --role) ROLE="${2:-}"; shift 2 ;;
+    --role=*) ROLE="${1#*=}"; shift ;;
+    --slug) SLUG="${2:-}"; shift 2 ;;
+    --branch) BRANCH="${2:-}"; shift 2 ;;
+    --base) BASE="${2:-}"; shift 2 ;;
+    --commit) COMMIT="${2:-}"; shift 2 ;;
+    --no-fetch) FETCH=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+in_git_repo || die "not a git repository. Run 'git init' first."
+ISSUE="$(validate_issue_number "$ISSUE")"
+[[ -n "$ROLE" ]] || die "a role is required (--role build|verify|integrate)"
+case "$ROLE" in
+  build|verify|integrate) ;;
+  *) die "invalid role '$ROLE': expected build, verify or integrate" ;;
+esac
+
+[[ -n "$SLUG" ]] || SLUG="issue-$ISSUE"
+if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  die "invalid slug '$SLUG': use lowercase letters, digits and hyphens"
+fi
+if [[ -n "$BRANCH" && ! "$BRANCH" =~ ^(issue|agent-system|integrate)/[a-z0-9][a-z0-9._/-]*$ ]]; then
+  die "invalid branch name '$BRANCH'.
+     Expected issue/<n>-<slug>, agent-system/<n>-<slug> or integrate/<topic>"
+fi
+if [[ -z "$BRANCH" ]]; then
+  if [[ "$ROLE" == "integrate" ]]; then
+    BRANCH="integrate/$(date +%Y-%m-%d)-$SLUG"
+  else
+    BRANCH="issue/${ISSUE}-${SLUG}"
+  fi
+fi
+[[ -n "$BASE" ]] || BASE="$(default_base_branch)"
+
+WORKTREE_ROOT="${WORKTREE_ROOT:-$REPO_ROOT/.worktrees}"
+TARGET="$WORKTREE_ROOT/issue-${ISSUE}-${ROLE}"
+
+if [[ -e "$TARGET" ]]; then
+  if [[ -n "$(ls -A "$TARGET" 2>/dev/null)" ]]; then
+    die "destination already exists and is not empty: $TARGET
+     Remove it first: ./scripts/worktree-remove --issue $ISSUE --role $ROLE"
+  fi
+  rmdir "$TARGET"
+fi
+
+if [[ "$FETCH" -eq 1 ]] && git -C "$REPO_ROOT" remote get-url origin >/dev/null 2>&1; then
+  info "fetching origin"
+  if ! git -C "$REPO_ROOT" fetch --prune origin >/dev/null 2>&1; then
+    warn "could not fetch origin — continuing with local refs only"
+  fi
+else
+  skip "fetch (no origin remote, or --no-fetch)"
+fi
+
+branch_exists() { git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$1"; }
+branch_checked_out_at() {
+  git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null \
+    | awk -v want="refs/heads/$1" '
+        /^worktree /  { path = substr($0, 10) }
+        /^branch /    { if (substr($0, 8) == want) print path }'
+}
+
+resolve_base() {
+  if branch_exists "$BASE"; then printf 'refs/heads/%s\n' "$BASE"
+  elif git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/origin/$BASE"; then
+    printf 'refs/remotes/origin/%s\n' "$BASE"
+  else
+    die "base branch '$BASE' not found locally or on origin"
+  fi
+}
+
+mkdir -p "$WORKTREE_ROOT"
+
+if [[ "$ROLE" == "verify" ]]; then
+  # Read-only intent: detached HEAD at an explicit commit.
+  if [[ -z "$COMMIT" ]]; then
+    if branch_exists "$BRANCH"; then
+      COMMIT="$(git -C "$REPO_ROOT" rev-parse "$BRANCH")"
+      info "no --commit given; using the head of $BRANCH"
+    else
+      COMMIT="$(current_commit)"
+      warn "no --commit given and branch '$BRANCH' does not exist; using HEAD"
+    fi
+  fi
+  commit_exists "$COMMIT" || die "commit '$COMMIT' not found in this repository"
+  COMMIT="$(git -C "$REPO_ROOT" rev-parse "${COMMIT}^{commit}")"
+  info "creating detached verify worktree at ${COMMIT:0:12}"
+  git -C "$REPO_ROOT" worktree add --detach "$TARGET" "$COMMIT" >/dev/null
+  ok "worktree created: $TARGET"
+  cat <<EOF
+
+  Path:   $TARGET
+  Commit: $COMMIT (detached — this worktree cannot advance a branch)
+
+Next:
+  cd "$TARGET"
+  ../../scripts/context-pack --issue $ISSUE --role verifier
+  # then run the verify-change skill in a fresh agent session
+EOF
+  exit 0
+fi
+
+# Write worktree: build or integrate.
+existing="$(branch_checked_out_at "$BRANCH" || true)"
+if [[ -n "$existing" ]]; then
+  die "branch '$BRANCH' is already checked out at:
+       $existing
+     Only one write agent may hold a branch at a time. Use that worktree, or
+     remove it: ./scripts/worktree-remove --issue $ISSUE --role $ROLE"
+fi
+
+if branch_exists "$BRANCH"; then
+  info "reusing existing branch $BRANCH"
+  git -C "$REPO_ROOT" worktree add "$TARGET" "$BRANCH" >/dev/null
+else
+  base_ref="$(resolve_base)"
+  info "creating branch $BRANCH from $base_ref"
+  git -C "$REPO_ROOT" worktree add -b "$BRANCH" "$TARGET" "$base_ref" >/dev/null
+fi
+
+BASE_COMMIT="$(git -C "$TARGET" rev-parse HEAD)"
+ok "worktree created: $TARGET"
+cat <<EOF
+
+  Path:        $TARGET
+  Branch:      $BRANCH
+  Base commit: $BASE_COMMIT
+
+Next:
+  cd "$TARGET"
+  ../../scripts/context-pack --issue $ISSUE --role $([[ "$ROLE" == build ]] && echo builder || echo integrator)
+  # then run the matching skill in a fresh agent session
+
+Remember: one write agent per branch, and record $BASE_COMMIT in the artefacts.
+EOF

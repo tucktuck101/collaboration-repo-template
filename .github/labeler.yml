@@ -1,0 +1,88 @@
+# Path-based labels, applied by .github/workflows/labeler.yml
+# (actions/labeler v5 configuration format).
+#
+# Labels describe *what changed*, never *who or what changed it*: no vendor
+# names, no model names, no "ai-generated" label. Provenance belongs in the
+# Pull Request's agent-assisted stage table, where a human wrote it.
+#
+# Create these labels first — see docs/github-setup.md.
+
+area:agent-system:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "AGENTS.md"
+          - ".agents/**"
+          - "CLAUDE.md"
+          - "GEMINI.md"
+          - ".cursor/**"
+          - ".github/copilot-instructions.md"
+
+area:github-config:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+
+area:scripts:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "scripts/**"
+          - "Taskfile.yml"
+
+area:documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - "docs/**"
+      - all-globs-to-all-files:
+          - "!.agents/skills/**"
+
+area:architecture:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/architecture.md"
+          - "docs/decisions/**"
+
+area:tests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "tests/**"
+          - "**/*.test.*"
+          - "**/*.spec.*"
+          - "**/test_*.py"
+
+area:dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "package.json"
+          - "package-lock.json"
+          - "pnpm-lock.yaml"
+          - "yarn.lock"
+          - "requirements*.txt"
+          - "pyproject.toml"
+          - "poetry.lock"
+          - "go.mod"
+          - "go.sum"
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "Gemfile*"
+
+area:security-sensitive:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/workflows/**"
+          - "SECURITY.md"
+          - ".agents/policies/permissions.yml"
+          - ".agents/policies/prohibited-actions.md"
+          - "**/auth/**"
+          - "**/*auth*"
+          - "**/*secret*"
+          - "**/*credential*"
+          - "**/*password*"
+          - "**/*token*"
+          - "Dockerfile*"
+          - "**/*.pem"
+
+area:work-artifacts:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "work/**"

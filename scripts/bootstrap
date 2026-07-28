@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+#
+# bootstrap — prepare a local environment for this repository.
+#
+# Safe to run repeatedly. Never overwrites your existing configuration.
+
+set -Eeuo pipefail
+SCRIPT_NAME="bootstrap"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/bootstrap [options]
+
+Prepares a local environment for working in this repository. Idempotent: run it
+as often as you like. It never overwrites files you already have.
+
+What it does:
+  * makes scripts/* executable
+  * creates .agents/local-bindings.yml from the example, if you have none
+  * creates project.env from project.env.example, if you have none
+  * installs project dependencies when a package manager and manifest are
+    present (skip with --no-install)
+  * reports missing external tools instead of installing them silently
+  * finishes by running ./scripts/doctor
+
+Options:
+  --no-install   Do not install project dependencies
+  -y, --yes      Do not prompt; take the safe default for every question
+  -h, --help     Show this help
+
+Exit status: 0 on success, non-zero if a required step failed.
+EOF
+}
+
+INSTALL=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-install) INSTALL=0; shift ;;
+    -y|--yes) ASSUME_YES=1; export ASSUME_YES; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+info "Bootstrapping $(basename "$REPO_ROOT")"
+
+# 1. Executable scripts ----------------------------------------------------
+changed=0
+while IFS= read -r script; do
+  if [[ ! -x "$script" ]]; then
+    chmod +x "$script"
+    changed=$((changed + 1))
+  fi
+done < <(find "$REPO_ROOT/scripts" -maxdepth 1 -type f ! -name '*.md' -print)
+if [[ "$changed" -gt 0 ]]; then
+  ok "made $changed script(s) executable"
+else
+  ok "scripts are executable"
+fi
+
+# 2. Local, per-developer configuration ------------------------------------
+copy_if_absent() {
+  local source_file="$1" target_file="$2"
+  if [[ -f "$target_file" ]]; then
+    skip "$(basename "$target_file") already exists — left untouched"
+  elif [[ -f "$source_file" ]]; then
+    cp "$source_file" "$target_file"
+    ok "created $(basename "$target_file") from $(basename "$source_file")"
+  fi
+}
+copy_if_absent "$REPO_ROOT/.agents/local-bindings.example.yml" \
+               "$REPO_ROOT/.agents/local-bindings.yml"
+copy_if_absent "$REPO_ROOT/project.env.example" "$REPO_ROOT/project.env"
+
+# 3. Project dependencies --------------------------------------------------
+if [[ "$INSTALL" -eq 1 ]]; then
+  if [[ -f "$REPO_ROOT/package.json" ]]; then
+    if pm="$(node_package_manager)"; then
+      info "installing Node dependencies with $pm"
+      ( cd "$REPO_ROOT" && "$pm" install )
+      ok "Node dependencies installed"
+    else
+      warn "package.json found but no package manager on PATH — install Node.js"
+    fi
+  fi
+  if [[ -f "$REPO_ROOT/requirements.txt" || -f "$REPO_ROOT/pyproject.toml" ]]; then
+    warn "Python project files found. This template does not choose a Python
+     environment for you. Create one (for example 'python3 -m venv .venv') and
+     record the install command in project.env."
+  fi
+  if [[ -f "$REPO_ROOT/go.mod" ]] && have go; then
+    info "downloading Go modules"
+    ( cd "$REPO_ROOT" && go mod download )
+    ok "Go modules downloaded"
+  fi
+  if [[ -f "$REPO_ROOT/Cargo.toml" ]] && have cargo; then
+    info "fetching Cargo dependencies"
+    ( cd "$REPO_ROOT" && cargo fetch )
+    ok "Cargo dependencies fetched"
+  fi
+else
+  skip "dependency installation (--no-install)"
+fi
+
+# 4. Git hygiene -----------------------------------------------------------
+if in_git_repo; then
+  ok "git repository detected (branch: $(current_branch))"
+else
+  warn "not a git repository yet. Run 'git init' before using the worktree or
+     verification scripts."
+fi
+mkdir -p "$REPO_ROOT/.worktrees"
+
+# 5. Environment report ----------------------------------------------------
+log ""
+info "Environment check"
+if ! "$REPO_ROOT/scripts/doctor"; then
+  warn "doctor reported problems — see above. Bootstrap itself completed."
+fi
+
+log ""
+ok "Bootstrap complete."
+cat <<EOF
+
+Next steps:
+  1. Read AGENTS.md.
+  2. Edit project.env to point the quality scripts at your real commands.
+  3. Create an issue, then: ./scripts/task-create --issue <number>
+EOF

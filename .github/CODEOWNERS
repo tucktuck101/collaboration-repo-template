@@ -1,0 +1,53 @@
+# CODEOWNERS — who must review what.
+#
+# ⚠️  PLACEHOLDERS. Replace every @OWNER-PLACEHOLDER before you rely on this
+#     file. See docs/github-setup.md → "CODEOWNERS".
+#
+# Rules:
+#   * Owners must have write access to the repository, or the rule is ignored
+#     silently — GitHub does not warn you.
+#   * The LAST matching pattern wins, so order matters.
+#   * CODEOWNERS only has teeth when the branch ruleset requires review from
+#     Code Owners. Configure that separately.
+#
+# Suggested replacements:
+#   @your-org/maintainers      a team (preferred: survives people leaving)
+#   @alice @bob                individuals, for a two-person project
+
+# ---------------------------------------------------------------------------
+# Default owner for everything not matched below.
+# ---------------------------------------------------------------------------
+*                           @OWNER-PLACEHOLDER
+
+# ---------------------------------------------------------------------------
+# The agent system. Changes here alter how every future change is made, so they
+# deserve the most careful review — and their own issue and Pull Request.
+# ---------------------------------------------------------------------------
+/AGENTS.md                  @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+/.agents/                   @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+/.github/                   @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+/scripts/                   @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+
+# Generated vendor shims. Never hand-edited; regenerated from .agents/adapters/.
+/CLAUDE.md                  @OWNER-PLACEHOLDER
+/GEMINI.md                  @OWNER-PLACEHOLDER
+/.cursor/                   @OWNER-PLACEHOLDER
+
+# ---------------------------------------------------------------------------
+# Architecture and decisions.
+# ---------------------------------------------------------------------------
+/docs/architecture.md       @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+/docs/decisions/            @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+
+# ---------------------------------------------------------------------------
+# Security-relevant files.
+# ---------------------------------------------------------------------------
+/SECURITY.md                @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+/.github/workflows/         @OWNER-PLACEHOLDER @SECOND-REVIEWER-PLACEHOLDER
+
+# ---------------------------------------------------------------------------
+# Per-issue artefacts are reviewed with the change they describe; the default
+# owner above is enough. Add a rule here only if you want a dedicated reviewer
+# for process artefacts:
+# /work/                    @PROCESS-REVIEWER-PLACEHOLDER
+# ---------------------------------------------------------------------------

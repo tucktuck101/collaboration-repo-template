@@ -1,0 +1,303 @@
+#!/usr/bin/env bash
+#
+# task-validate — validate the artefacts for one issue.
+
+set -Eeuo pipefail
+SCRIPT_NAME="task-validate"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/task-validate --issue <number> [options]
+
+Validates work/ISSUE-<number>/ :
+
+  * required artefacts exist for the requested stage
+  * YAML frontmatter parses
+  * frontmatter satisfies the matching schema in .agents/contracts/
+  * commit SHAs are well formed, and exist in this repository when it has them
+  * required Markdown sections are present
+  * no unresolved <FILL_...> template placeholders remain
+  * plan.md was committed before build-handoff.md, where Git history shows it
+  * verification.md refers to the result commit the build handoff reports
+
+Options:
+  --issue <number>   Issue number (required)
+  --stage <stage>    Require the artefacts for a stage:
+                       task   -> task.yml
+                       plan   -> task.yml, plan.md
+                       build  -> task.yml, plan.md, build-handoff.md
+                       verify -> task.yml, plan.md, build-handoff.md,
+                                 verification.md
+                     Default: task.
+                     Artefacts belonging to a LATER stage are still scaffolding,
+                     so their problems are reported as warnings, not failures.
+                     Use --strict to treat those warnings as failures too.
+  --strict           Treat warnings as failures
+  -h, --help         Show this help
+
+Exit status: 0 if every requested validation passed, 1 otherwise.
+EOF
+}
+
+ISSUE=""
+STAGE="task"
+STRICT=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --stage) STAGE="${2:-}"; shift 2 ;;
+    --strict) STRICT=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+ISSUE="$(validate_issue_number "$ISSUE")"
+case "$STAGE" in
+  task|plan|build|verify) ;;
+  *) die "--stage must be one of: task, plan, build, verify (got '$STAGE')" ;;
+esac
+
+DIR="$(issue_dir "$ISSUE")"
+REL="work/ISSUE-$ISSUE"
+[[ -d "$DIR" ]] || die "no artefacts for issue #$ISSUE.
+     Create them with: ./scripts/task-create --issue $ISSUE"
+
+CONTRACTS="$REPO_ROOT/.agents/contracts"
+FAILURES=0
+WARNINGS=0
+fail_check() { error "$*"; FAILURES=$((FAILURES + 1)); }
+warn_check() { warn "$*"; WARNINGS=$((WARNINGS + 1)); }
+
+required_for_stage() {
+  case "$STAGE" in
+    task)   printf 'task.yml\n' ;;
+    plan)   printf 'task.yml\nplan.md\n' ;;
+    build)  printf 'task.yml\nplan.md\nbuild-handoff.md\n' ;;
+    verify) printf 'task.yml\nplan.md\nbuild-handoff.md\nverification.md\n' ;;
+  esac
+}
+
+is_required() {
+  required_for_stage | grep -qx "$1"
+}
+
+# 1. Presence --------------------------------------------------------------
+info "Artefacts for issue #$ISSUE (stage: $STAGE)"
+while IFS= read -r name; do
+  if [[ -f "$DIR/$name" ]]; then
+    ok "present: $REL/$name"
+  else
+    fail_check "missing required artefact for stage '$STAGE': $REL/$name"
+  fi
+done < <(required_for_stage)
+
+# 2. Schema + frontmatter --------------------------------------------------
+validate_artifact() {
+  local name="$1" schema="$2" kind="$3"
+  local path="$DIR/$name"
+  [[ -f "$path" ]] || return 0
+  if agentkit validate --schema "$CONTRACTS/$schema" --data "$path" \
+       --kind "$kind" --label "$name" --quiet; then
+    ok "schema: $REL/$name"
+  elif is_required "$name"; then
+    fail_check "schema validation failed: $REL/$name"
+  else
+    # Artefacts for a later stage are still scaffolding at this point.
+    warn_check "$REL/$name does not satisfy its schema yet (not required at stage '$STAGE')"
+  fi
+}
+
+log ""
+info "Schema validation"
+validate_artifact task.yml           task.schema.json          yaml
+validate_artifact plan.md            plan.schema.json          frontmatter
+validate_artifact build-handoff.md   handoff.schema.json       frontmatter
+validate_artifact verification.md    verification.schema.json  frontmatter
+validate_artifact retrospective.md   run.schema.json           frontmatter
+
+# 3. Required sections -----------------------------------------------------
+check_sections() {
+  local name="$1"; shift
+  local path="$DIR/$name"
+  [[ -f "$path" ]] || return 0
+  local args=()
+  for section in "$@"; do args+=(--section "$section"); done
+  if agentkit sections "$path" "${args[@]}" --quiet; then
+    ok "sections: $REL/$name"
+  elif is_required "$name"; then
+    fail_check "missing required section(s): $REL/$name"
+  else
+    warn_check "$REL/$name is missing section(s) (not required at stage '$STAGE')"
+  fi
+}
+
+log ""
+info "Required sections"
+check_sections plan.md \
+  "Objective" "Existing behaviour" "Relevant files" "Proposed changes" \
+  "Data-flow implications" "Test changes" "Edge cases" \
+  "Security considerations" "Documentation impact" "Architecture impact" \
+  "Explicit exclusions" "Verification commands" "Open questions"
+check_sections build-handoff.md \
+  "Outcome" "Base and result commits" "Files changed" \
+  "Tests added or changed" "Commands executed and results" "Plan deviations" \
+  "Assumptions" "Known limitations" "Areas requiring reviewer attention"
+check_sections verification.md \
+  "Acceptance-criteria matrix" "Plan conformance" "Functional correctness" \
+  "Test quality" "Regression risk" "Security" "Accessibility" \
+  "Maintainability" "Documentation" "Unnecessary changes" "Findings" "Verdict"
+check_sections retrospective.md \
+  "What worked" "What caused rework" "Missing context" \
+  "Planning weaknesses" "Build misunderstandings" "What verification caught" \
+  "Human interventions" "Proposed improvement"
+
+# 4. Placeholders ----------------------------------------------------------
+log ""
+info "Unresolved placeholders"
+for name in task.yml plan.md build-handoff.md verification.md retrospective.md; do
+  path="$DIR/$name"
+  [[ -f "$path" ]] || continue
+  if agentkit placeholders "$path" --quiet; then
+    ok "no placeholders: $REL/$name"
+  elif is_required "$name"; then
+    fail_check "unresolved placeholders in required artefact: $REL/$name"
+  else
+    warn_check "unresolved placeholders in $REL/$name (not required at stage '$STAGE')"
+  fi
+done
+
+# 5. Commit SHAs -----------------------------------------------------------
+log ""
+info "Commit references"
+read_field() {
+  local path="$1" key="$2" kind="$3"
+  agentkit get "$path" "$key" --kind "$kind" --default "" 2>/dev/null || true
+}
+
+# check_commit <label> <value> <allow_unknown> [strict]
+# strict defaults to 1. When 0 (the artefact belongs to a later stage and is
+# still scaffolding) problems are reported as warnings rather than failures.
+check_commit() {
+  local label="$1" value="$2" allow_unknown="$3" strict="${4:-1}"
+  local report=fail_check
+  [[ "$strict" -eq 1 ]] || report=warn_check
+  if [[ -z "$value" ]]; then
+    return 0
+  fi
+  if [[ "$value" == "UNKNOWN" || "$value" == "NONE" ]]; then
+    if [[ "$allow_unknown" -eq 1 ]]; then
+      warn_check "$label is '$value'"
+    else
+      "$report" "$label must be a real commit SHA, found '$value'"
+    fi
+    return 0
+  fi
+  if ! is_full_sha "$value"; then
+    "$report" "$label is not a 40-character commit SHA: '$value'"
+    return 0
+  fi
+  if in_git_repo; then
+    if commit_exists "$value"; then
+      ok "$label exists: ${value:0:12}"
+    else
+      warn_check "$label ${value:0:12} is not present in this clone (fetch, or check the SHA)"
+    fi
+  fi
+}
+
+PLAN_BASE=""; HANDOFF_RESULT=""; VERIFY_RESULT=""
+if [[ -f "$DIR/task.yml" ]]; then
+  check_commit "task.yml base_commit" "$(read_field "$DIR/task.yml" base_commit yaml)" 1
+fi
+if [[ -f "$DIR/plan.md" ]]; then
+  PLAN_BASE="$(read_field "$DIR/plan.md" base_commit frontmatter)"
+  check_commit "plan.md base_commit" "$PLAN_BASE" 1
+fi
+HANDOFF_STRICT=0; is_required build-handoff.md && HANDOFF_STRICT=1
+VERIFY_STRICT=0;  is_required verification.md  && VERIFY_STRICT=1
+if [[ -f "$DIR/build-handoff.md" ]]; then
+  check_commit "build-handoff.md base_commit" \
+    "$(read_field "$DIR/build-handoff.md" base_commit frontmatter)" 1
+  HANDOFF_RESULT="$(read_field "$DIR/build-handoff.md" result_commit frontmatter)"
+  check_commit "build-handoff.md result_commit" "$HANDOFF_RESULT" 0 "$HANDOFF_STRICT"
+fi
+if [[ -f "$DIR/verification.md" ]]; then
+  VERIFY_RESULT="$(read_field "$DIR/verification.md" result_commit frontmatter)"
+  check_commit "verification.md result_commit" "$VERIFY_RESULT" 0 "$VERIFY_STRICT"
+fi
+
+# 6. Verification refers to the built commit -------------------------------
+if [[ -n "$HANDOFF_RESULT" && -n "$VERIFY_RESULT" ]] \
+   && is_full_sha "$HANDOFF_RESULT" && is_full_sha "$VERIFY_RESULT"; then
+  if [[ "$HANDOFF_RESULT" == "$VERIFY_RESULT" ]]; then
+    ok "verification.md reviews the commit build-handoff.md reports"
+  elif in_git_repo && commit_exists "$HANDOFF_RESULT" && commit_exists "$VERIFY_RESULT" \
+       && git -C "$REPO_ROOT" merge-base --is-ancestor "$HANDOFF_RESULT" "$VERIFY_RESULT" 2>/dev/null; then
+    warn_check "verification reviewed ${VERIFY_RESULT:0:12}, which is later than the
+     handoff's ${HANDOFF_RESULT:0:12}. Confirm the handoff is up to date."
+  elif [[ "$VERIFY_STRICT" -eq 1 ]]; then
+    fail_check "verification.md reviewed ${VERIFY_RESULT:0:12} but build-handoff.md
+     reports ${HANDOFF_RESULT:0:12}. Reverify, or correct the artefacts."
+  else
+    warn_check "verification.md reviewed ${VERIFY_RESULT:0:12} but build-handoff.md
+     reports ${HANDOFF_RESULT:0:12} (not required at stage '$STAGE')."
+  fi
+fi
+
+# 7. Plan-before-build sequencing -----------------------------------------
+log ""
+info "Plan-before-build sequencing"
+first_commit_for() {
+  git -C "$REPO_ROOT" log --diff-filter=A --format=%H -- "$1" 2>/dev/null | tail -1
+}
+if in_git_repo && [[ -f "$DIR/plan.md" && -f "$DIR/build-handoff.md" ]]; then
+  plan_commit="$(first_commit_for "$REL/plan.md")"
+  build_commit="$(first_commit_for "$REL/build-handoff.md")"
+  if [[ -z "$plan_commit" || -z "$build_commit" ]]; then
+    skip "sequencing: artefacts are not both committed yet — cannot check from history"
+  elif [[ "$plan_commit" == "$build_commit" ]]; then
+    warn_check "plan.md and build-handoff.md were added in the same commit
+     (${plan_commit:0:12}). Git history cannot show that planning came first."
+  elif git -C "$REPO_ROOT" merge-base --is-ancestor "$plan_commit" "$build_commit" 2>/dev/null; then
+    ok "plan.md was committed before build-handoff.md"
+  else
+    fail_check "build-handoff.md (${build_commit:0:12}) was committed before
+     plan.md (${plan_commit:0:12}). Plan before build."
+  fi
+else
+  skip "sequencing: needs a git repository with both artefacts"
+fi
+
+# 8. Plan approval ---------------------------------------------------------
+if [[ -f "$DIR/plan.md" ]]; then
+  state="$(read_field "$DIR/plan.md" approval.state frontmatter)"
+  approver="$(read_field "$DIR/plan.md" approval.approver frontmatter)"
+  case "$STAGE" in
+    build|verify)
+      if [[ "$state" == "approved" && -n "$approver" ]]; then
+        ok "plan approved by $approver"
+      else
+        fail_check "plan.md is not approved (approval.state='$state',
+     approver='$approver'). A human must approve before build."
+      fi
+      ;;
+    *)
+      if [[ "$state" == "approved" ]]; then ok "plan approved"; else
+        skip "plan approval is '$state' — required before the build stage"; fi
+      ;;
+  esac
+fi
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  error "$FAILURES validation failure(s), $WARNINGS warning(s) for issue #$ISSUE."
+  exit 1
+fi
+if [[ "$WARNINGS" -gt 0 && "$STRICT" -eq 1 ]]; then
+  error "$WARNINGS warning(s) and --strict was requested."
+  exit 1
+fi
+ok "Issue #$ISSUE artefacts valid for stage '$STAGE' ($WARNINGS warning(s))."

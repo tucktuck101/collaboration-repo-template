@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+#
+# lint — run the project's linter, plus ShellCheck on this repository's scripts.
+
+set -Eeuo pipefail
+SCRIPT_NAME="lint"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/lint [--no-shellcheck]
+
+Runs the project's linter, taken from (in order):
+
+  1. LINT_CMD in project.env
+  2. a "lint" script in package.json
+  3. a "lint" target in the Makefile
+
+If none is configured, the project lint step reports SKIP.
+
+It also runs ShellCheck over scripts/ and tests/ when ShellCheck is installed.
+When it is not installed, that step reports SKIP with an install hint — it is
+never silently treated as a pass.
+
+Options:
+  --no-shellcheck  Skip the script lint step
+  -h, --help       Show this help
+EOF
+}
+
+RUN_SHELLCHECK=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-shellcheck) RUN_SHELLCHECK=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+status=0
+
+run_project_stage lint "project lint" || status=1
+
+if [[ "$RUN_SHELLCHECK" -eq 1 ]]; then
+  if have shellcheck; then
+    files=()
+    while IFS= read -r file; do files+=("$file"); done < <(
+      find "$REPO_ROOT/scripts" "$REPO_ROOT/tests" -type f \
+        \( -name '*.sh' -o ! -name '*.*' \) 2>/dev/null | sort
+    )
+    if [[ "${#files[@]}" -gt 0 ]]; then
+      info "shellcheck: ${#files[@]} script(s)"
+      if shellcheck --shell=bash --external-sources --severity=warning "${files[@]}"; then
+        ok "shellcheck passed"
+      else
+        error "shellcheck reported problems"
+        status=1
+      fi
+    else
+      skip "shellcheck: no scripts found"
+    fi
+  else
+    skip "shellcheck not installed — script linting did not run.
+     Install: https://www.shellcheck.net/"
+  fi
+fi
+
+exit "$status"

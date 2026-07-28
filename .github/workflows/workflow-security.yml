@@ -1,0 +1,95 @@
+# Workflow security — lint the automation itself.
+#
+# Workflows and scripts run with repository credentials. They get the same
+# scrutiny as application code, plus checks for over-broad permissions and
+# unpinned third-party actions.
+
+name: Workflow security
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/**"
+      - "scripts/**"
+      - "tests/**"
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "scripts/**"
+      - "tests/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-security-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Lint workflows and scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        # Maintainers: pin to a full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: actionlint
+        run: |
+          set -Eeuo pipefail
+          # actionlint ships as a single binary on ubuntu-latest runners only
+          # via download. If the download fails, report SKIP rather than
+          # pretending the workflows were linted.
+          if command -v actionlint >/dev/null 2>&1; then
+            actionlint -color
+          elif bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) >/dev/null 2>&1; then
+            ./actionlint -color
+          else
+            echo "::warning::actionlint could not be installed; workflow linting did not run."
+          fi
+
+      - name: ShellCheck
+        run: |
+          set -Eeuo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            echo "::warning::shellcheck not available; script linting did not run."
+            exit 0
+          fi
+          files=$(find scripts tests -type f \( -name '*.sh' -o ! -name '*.*' \) | sort)
+          echo "$files"
+          # shellcheck disable=SC2086
+          shellcheck --shell=bash --external-sources --severity=warning $files
+
+      - name: Audit workflow permissions and action pinning
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/lib/agentkit.py workflow-audit \
+            .github/workflows/*.yml \
+            --allow-write pull-requests --allow-write issues
+
+      - name: Reject dangerous workflow patterns
+        run: |
+          set -Eeuo pipefail
+          problems=0
+          # pull_request_target runs with a writable token and the base repo's
+          # secrets. Combined with a checkout of untrusted head code it is the
+          # classic supply-chain hole in GitHub Actions.
+          if grep -rln 'pull_request_target' .github/workflows/; then
+            echo "::error::pull_request_target is used. It exposes secrets to untrusted forks; use pull_request instead, or justify it in an ADR."
+            problems=$((problems + 1))
+          fi
+          # Untrusted input interpolated straight into a shell.
+          if grep -rEn 'run:.*\$\{\{[^}]*github\.event\.(issue|pull_request|comment)\.(title|body)' .github/workflows/; then
+            echo "::error::Untrusted event text is interpolated into a run block. Pass it through env: instead."
+            problems=$((problems + 1))
+          fi
+          if [[ "$problems" -gt 0 ]]; then exit 1; fi
+          echo "No dangerous workflow patterns found."
+
+      - name: Run script tests
+        run: ./scripts/test --only-scripts

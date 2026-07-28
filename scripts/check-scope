@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+#
+# check-scope — compare the real diff with the task's allowed paths and the
+# plan's expected paths.
+
+set -Eeuo pipefail
+SCRIPT_NAME="check-scope"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/check-scope --issue <number> [options]
+
+Compares three sets of paths:
+
+  allowed  work/ISSUE-<n>/task.yml   -> scope.allowed_paths / forbidden_paths
+  planned  work/ISSUE-<n>/plan.md    -> planned_paths (frontmatter)
+  actual   the diff between the base and the current head
+
+Reports:
+  * out-of-scope files      -> failure (policy violation)
+  * forbidden-path matches  -> failure
+  * unplanned files         -> warning (allowed, but the plan did not mention them)
+  * planned but untouched   -> warning (the plan may be stale)
+
+Glob patterns use shell matching; `**` is treated as `*`, which matches across
+directory separators.
+
+Options:
+  --issue <number>   Issue number (required)
+  --base <ref>       Compare against this ref; default: merge-base with the
+                     base branch, else the task's base_commit
+  --include-work     Also check work/ISSUE-<n>/** (excluded by default: stage
+                     artefacts are always allowed)
+  --warn-only        Report violations but exit 0
+  -h, --help         Show this help
+
+Exit status: 0 when in scope (or --warn-only), 1 when out of scope.
+EOF
+}
+
+ISSUE=""; BASE_REF=""; WARN_ONLY=0; INCLUDE_WORK=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --base) BASE_REF="${2:-}"; shift 2 ;;
+    --include-work) INCLUDE_WORK=1; shift ;;
+    --warn-only) WARN_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+ISSUE="$(validate_issue_number "$ISSUE")"
+in_git_repo || die "not a git repository; cannot compute a diff."
+
+DIR="$(issue_dir "$ISSUE")"
+REL="work/ISSUE-$ISSUE"
+TASK="$DIR/task.yml"
+PLAN="$DIR/plan.md"
+[[ -f "$TASK" ]] || die "missing $REL/task.yml — create it with ./scripts/task-create --issue $ISSUE"
+
+read_list() {
+  # Prints one entry per line from a YAML/JSON list, or nothing.
+  local file="$1" key="$2" kind="$3" json
+  json="$(agentkit get "$file" "$key" --kind "$kind" --default "[]" 2>/dev/null || printf '[]')"
+  printf '%s' "$json" | "$(python_bin)" -c '
+import json, sys
+try:
+    data = json.loads(sys.stdin.read() or "[]")
+except json.JSONDecodeError:
+    sys.exit(0)
+if isinstance(data, list):
+    for item in data:
+        if isinstance(item, str):
+            print(item)
+'
+}
+
+ALLOWED=()
+while IFS= read -r line; do [[ -n "$line" ]] && ALLOWED+=("$line"); done \
+  < <(read_list "$TASK" scope.allowed_paths yaml)
+FORBIDDEN=()
+while IFS= read -r line; do [[ -n "$line" ]] && FORBIDDEN+=("$line"); done \
+  < <(read_list "$TASK" scope.forbidden_paths yaml)
+PLANNED=()
+if [[ -f "$PLAN" ]]; then
+  while IFS= read -r line; do [[ -n "$line" ]] && PLANNED+=("$line"); done \
+    < <(read_list "$PLAN" planned_paths frontmatter)
+fi
+
+[[ "${#ALLOWED[@]}" -gt 0 ]] \
+  || die "$REL/task.yml declares no scope.allowed_paths. Add at least one."
+
+# Determine the comparison base.
+if [[ -z "$BASE_REF" ]]; then
+  base_branch="$(default_base_branch)"
+  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$base_branch"; then
+    BASE_REF="$(git -C "$REPO_ROOT" merge-base HEAD "$base_branch" 2>/dev/null || true)"
+  fi
+  if [[ -z "$BASE_REF" ]]; then
+    BASE_REF="$(agentkit get "$TASK" base_commit --kind yaml --default "" 2>/dev/null || true)"
+  fi
+fi
+[[ -n "$BASE_REF" && "$BASE_REF" != "UNKNOWN" ]] \
+  || die "cannot determine a base commit to diff against. Pass --base <ref>."
+commit_exists "$BASE_REF" || die "base ref '$BASE_REF' does not exist in this repository"
+
+CHANGED=()
+while IFS= read -r file; do
+  [[ -n "$file" ]] || continue
+  if [[ "$INCLUDE_WORK" -eq 0 && "$file" == "$REL/"* ]]; then continue; fi
+  CHANGED+=("$file")
+done < <(git -C "$REPO_ROOT" diff --name-only "$BASE_REF" -- 2>/dev/null;
+         git -C "$REPO_ROOT" diff --name-only --cached "$BASE_REF" -- 2>/dev/null;
+         git -C "$REPO_ROOT" diff --name-only "$BASE_REF"..HEAD -- 2>/dev/null)
+# De-duplicate while preserving order.
+UNIQUE=()
+for file in ${CHANGED[@]+"${CHANGED[@]}"}; do
+  duplicate=0
+  for seen in ${UNIQUE[@]+"${UNIQUE[@]}"}; do
+    [[ "$seen" == "$file" ]] && duplicate=1 && break
+  done
+  [[ "$duplicate" -eq 0 ]] && UNIQUE+=("$file")
+done
+CHANGED=(${UNIQUE[@]+"${UNIQUE[@]}"})
+
+matches_any() {
+  local path="$1"; shift
+  local pattern normalised
+  for pattern in "$@"; do
+    normalised="${pattern//\*\*/\*}"
+    normalised="${normalised%/}"
+    # shellcheck disable=SC2053
+    if [[ "$path" == $normalised || "$path" == $normalised/* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+info "Scope check for issue #$ISSUE"
+log "  base:    ${BASE_REF:0:12}"
+log "  head:    $(current_commit | cut -c1-12) ($(current_branch))"
+log "  allowed: ${#ALLOWED[@]} pattern(s)   planned: ${#PLANNED[@]} path(s)"
+log "  changed: ${#CHANGED[@]} file(s)$([[ "$INCLUDE_WORK" -eq 0 ]] && printf ' (excluding %s/)' "$REL")"
+log ""
+
+VIOLATIONS=0
+UNPLANNED=0
+
+if [[ "${#CHANGED[@]}" -eq 0 ]]; then
+  warn "no changed files detected against ${BASE_REF:0:12}"
+fi
+
+for file in ${CHANGED[@]+"${CHANGED[@]}"}; do
+  if [[ "${#FORBIDDEN[@]}" -gt 0 ]] && matches_any "$file" "${FORBIDDEN[@]}"; then
+    error "forbidden path changed: $file"
+    VIOLATIONS=$((VIOLATIONS + 1))
+    continue
+  fi
+  if ! matches_any "$file" "${ALLOWED[@]}"; then
+    error "out of scope: $file"
+    VIOLATIONS=$((VIOLATIONS + 1))
+    continue
+  fi
+  if [[ "${#PLANNED[@]}" -gt 0 ]] && ! matches_any "$file" "${PLANNED[@]}"; then
+    warn "allowed but not in the plan: $file"
+    UNPLANNED=$((UNPLANNED + 1))
+    continue
+  fi
+  ok "in scope: $file"
+done
+
+for planned in ${PLANNED[@]+"${PLANNED[@]}"}; do
+  found=0
+  for file in ${CHANGED[@]+"${CHANGED[@]}"}; do
+    if matches_any "$file" "$planned"; then found=1; break; fi
+  done
+  [[ "$found" -eq 0 ]] && warn "planned but not changed: $planned"
+done
+
+log ""
+if [[ "$VIOLATIONS" -gt 0 ]]; then
+  error "$VIOLATIONS file(s) outside the declared scope of issue #$ISSUE."
+  log "     Either narrow the change, or update scope.allowed_paths in $REL/task.yml"
+  log "     with the human owner's agreement — do not widen scope silently."
+  [[ "$WARN_ONLY" -eq 1 ]] && exit 0
+  exit 1
+fi
+if [[ "$UNPLANNED" -gt 0 ]]; then
+  warn "$UNPLANNED allowed file(s) were not named in the plan. Record them as
+     plan deviations in the build handoff."
+fi
+ok "All changed files are within scope for issue #$ISSUE."

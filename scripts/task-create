@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+#
+# task-create — scaffold work/ISSUE-<n>/ from the artefact templates.
+
+set -Eeuo pipefail
+SCRIPT_NAME="task-create"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/task-create --issue <number> [options]
+
+Creates work/ISSUE-<number>/ and populates it from .agents/templates/:
+
+  task.yml            plan.md            build-handoff.md
+  verification.md     retrospective.md
+
+Template tokens are substituted: {{ISSUE}}, {{BRANCH}}, {{BASE_BRANCH}},
+{{BASE_COMMIT}}, {{DATE}}. Everything a human must decide stays as a
+<FILL_...> placeholder, and ./scripts/task-validate fails while any remain.
+
+Existing files are never overwritten unless --force is given: these artefacts
+are a record of what happened.
+
+Options:
+  --issue <number>   Issue number (required, positive integer)
+  --slug <text>      Branch slug; defaults to "issue-<number>"
+  --branch <name>    Full branch name; overrides --slug
+  --base <branch>    Base branch; defaults to origin HEAD, then main
+  --only <artefact>  Create one of: task, plan, build-handoff, verification,
+                     retrospective
+  --force            Overwrite existing artefacts (destructive; asks first
+                     unless ASSUME_YES=1)
+  -h, --help         Show this help
+
+Examples:
+  ./scripts/task-create --issue 42
+  ./scripts/task-create --issue 42 --slug export-project
+  ./scripts/task-create --issue 42 --only retrospective
+EOF
+}
+
+ISSUE=""
+SLUG=""
+BRANCH=""
+BASE=""
+ONLY=""
+FORCE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --slug) SLUG="${2:-}"; shift 2 ;;
+    --branch) BRANCH="${2:-}"; shift 2 ;;
+    --base) BASE="${2:-}"; shift 2 ;;
+    --only) ONLY="${2:-}"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+ISSUE="$(validate_issue_number "$ISSUE")"
+
+if [[ -n "$ONLY" ]]; then
+  case "$ONLY" in
+    task|plan|build-handoff|verification|retrospective) ;;
+    *) die "--only must be one of: task, plan, build-handoff, verification, retrospective (got '$ONLY')" ;;
+  esac
+fi
+
+[[ -n "$SLUG" ]] || SLUG="issue-$ISSUE"
+if [[ ! "$SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+  die "invalid slug '$SLUG': use lowercase letters, digits and hyphens"
+fi
+[[ -n "$BRANCH" ]] || BRANCH="issue/${ISSUE}-${SLUG}"
+[[ -n "$BASE" ]] || BASE="$(default_base_branch)"
+
+BASE_COMMIT="$(current_commit)"
+DATE="$(date +%Y-%m-%d)"
+
+TEMPLATES="$REPO_ROOT/.agents/templates"
+[[ -d "$TEMPLATES" ]] || die "template directory not found: $TEMPLATES"
+
+TARGET="$(issue_dir "$ISSUE")"
+mkdir -p "$TARGET"
+
+render() {
+  local template="$1" target="$2" name
+  name="$(basename "$target")"
+  if [[ ! -f "$template" ]]; then
+    die "missing template: $template"
+  fi
+  if [[ -f "$target" && "$FORCE" -eq 0 ]]; then
+    skip "$name already exists — not overwritten (use --force to replace)"
+    return 0
+  fi
+  if [[ -f "$target" && "$FORCE" -eq 1 ]]; then
+    confirm "Overwrite existing $name for issue #$ISSUE?" \
+      || die "refused to overwrite $name"
+  fi
+  # Substitution is deliberately literal and limited to these five tokens.
+  sed \
+    -e "s|{{ISSUE}}|$ISSUE|g" \
+    -e "s|{{BRANCH}}|$BRANCH|g" \
+    -e "s|{{BASE_BRANCH}}|$BASE|g" \
+    -e "s|{{BASE_COMMIT}}|$BASE_COMMIT|g" \
+    -e "s|{{DATE}}|$DATE|g" \
+    "$template" > "$target.tmp"
+  mv "$target.tmp" "$target"
+  ok "wrote work/ISSUE-$ISSUE/$name"
+}
+
+create_one() {
+  case "$1" in
+    task)           render "$TEMPLATES/task.yml"          "$TARGET/task.yml" ;;
+    plan)           render "$TEMPLATES/plan.md"           "$TARGET/plan.md" ;;
+    build-handoff)  render "$TEMPLATES/build-handoff.md"  "$TARGET/build-handoff.md" ;;
+    verification)   render "$TEMPLATES/verification.md"   "$TARGET/verification.md" ;;
+    retrospective)  render "$TEMPLATES/retrospective.md"  "$TARGET/retrospective.md" ;;
+  esac
+}
+
+info "Creating artefacts for issue #$ISSUE"
+log "  branch:      $BRANCH"
+log "  base branch: $BASE"
+log "  base commit: $BASE_COMMIT"
+log ""
+
+if [[ -n "$ONLY" ]]; then
+  create_one "$ONLY"
+else
+  for artefact in task plan build-handoff verification retrospective; do
+    create_one "$artefact"
+  done
+fi
+
+if [[ "$BASE_COMMIT" == "UNKNOWN" ]]; then
+  warn "no git commit available; base_commit was written as UNKNOWN.
+     Fill it in once the repository has a commit."
+fi
+
+cat <<EOF
+
+Next steps:
+  1. Fill in work/ISSUE-$ISSUE/task.yml — every <FILL_...> placeholder.
+  2. Validate:        ./scripts/task-validate --issue $ISSUE
+  3. Create a branch: ./scripts/worktree-create --issue $ISSUE --role build
+  4. Plan the work:   ./scripts/context-pack --issue $ISSUE --role planner
+EOF

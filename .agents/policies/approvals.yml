@@ -1,0 +1,93 @@
+# Human approval gates.
+#
+# Every gate below is a point where work stops until a named human decides.
+# Agents may prepare the material for a gate. Agents never pass one themselves.
+
+version: "0.1"
+
+principles:
+  - A human owner is accountable for every merged change.
+  - Approval is recorded where the next stage can read it — in the issue, the
+    Pull Request, or an artefact's frontmatter.
+  - An approval applies to a specific commit or artefact version, not to a
+    person or a branch in general.
+  - Silence is not approval.
+
+gates:
+  - id: issue-ready
+    question: Is this issue implementable as written?
+    before_stage: plan
+    approver: human owner
+    recorded_in: GitHub issue label status:ready
+    criteria:
+      - acceptance criteria are observable
+      - exclusions and dependencies are stated
+      - risk level is set
+
+  - id: plan-approved
+    question: Is this the right plan, at the right scope?
+    before_stage: build
+    approver: human owner (a second human for risk:high)
+    recorded_in: work/ISSUE-<n>/plan.md frontmatter approval.state
+    criteria:
+      - the plan addresses every acceptance criterion
+      - the file list and exclusions are believable
+      - open questions are answered or explicitly deferred
+      - no undeclared architecture change
+
+  - id: architecture-accepted
+    question: Do we accept this cross-cutting decision?
+    before_stage: implementing the decision
+    approver: human owner plus one other human
+    recorded_in: docs/decisions/ADR-<n>-<slug>.md status field
+    criteria:
+      - options and trade-offs are documented
+      - consequences and reversal cost are stated
+      - agents may propose; only a human sets status to accepted
+
+  - id: security-review-cleared
+    question: Are the security implications acceptable?
+    before_stage: merge
+    approver: human owner plus a reviewer with security context
+    recorded_in: Pull Request review
+    applies_when:
+      - authentication, authorisation or session handling changes
+      - user input, file handling, network access or deserialisation changes
+      - secrets, tokens or credentials handling changes
+      - CI workflows, permissions or dependencies change
+      - personal or sensitive data is processed
+
+  - id: verification-passed
+    question: Did an independent pass confirm the work?
+    before_stage: merge
+    approver: human reviewer, reading work/ISSUE-<n>/verification.md
+    recorded_in: Pull Request review
+    criteria:
+      - verdict is PASS or PASS_WITH_FOLLOW_UP
+      - the verified result commit equals the current branch head
+      - follow-up items are filed as issues
+
+  - id: merge
+    question: Do we ship this?
+    before_stage: main
+    approver: human with write access, who is not the sole author of the change
+    recorded_in: the merge commit and the Pull Request
+    criteria:
+      - required status checks pass
+      - conversations resolved
+      - the human owner can explain every line of the change
+    performed_by: human   # never an agent, never an automation
+
+reverification:
+  required_when:
+    - any commit is added after the verified result commit, other than changes
+      confined to work/ISSUE-<n>/** documentation of the review itself
+    - a rebase or squash changes the resulting tree
+    - an integration combines the branch with another change
+  enforced_by: scripts/check-verification-freshness
+
+escalation:
+  - Any human may stop any stage at any time.
+  - A blocked agent writes what it found and waits; it does not improvise.
+  - Disagreement between reviewers is resolved by the human owner, or escalated
+    to an ADR if it is a design question.

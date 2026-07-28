@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+#
+# doctor — diagnose this environment and report what is missing.
+#
+# Optional tools produce warnings, not failures: the template must remain
+# usable on a plain machine with git and Python.
+
+set -Eeuo pipefail
+SCRIPT_NAME="doctor"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/doctor [options]
+
+Reports on the local environment: required tools, optional tools, repository
+state, authentication, local configuration and generated-instruction drift.
+
+Options:
+  --strict     Treat warnings as failures (used in CI)
+  -h, --help   Show this help
+
+Exit status:
+  0  everything required is present (warnings may have been printed)
+  1  a required tool or a required condition is missing
+EOF
+}
+
+STRICT=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --strict) STRICT=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+FAILURES=0
+WARNINGS=0
+fail_check() { error "$*"; FAILURES=$((FAILURES + 1)); }
+warn_check() { warn "$*"; WARNINGS=$((WARNINGS + 1)); }
+
+report_required() {
+  local tool="$1" hint="$2"
+  if have "$tool"; then
+    ok "$tool — $($tool --version 2>&1 | head -1)"
+  else
+    fail_check "$tool is required but not installed. $hint"
+  fi
+}
+
+report_optional() {
+  local tool="$1" why="$2" hint="$3"
+  if have "$tool"; then
+    ok "$tool — $($tool --version 2>&1 | head -1)"
+  else
+    warn_check "$tool not found. $why Install: $hint"
+  fi
+}
+
+info "Required tools"
+report_required git "See https://git-scm.com/downloads"
+if python_bin >/dev/null; then
+  ok "python3 — $("$(python_bin)" --version 2>&1)"
+else
+  fail_check "python3 is required for artefact and schema validation.
+     Install Python 3.8+ from https://www.python.org/downloads/"
+fi
+if [[ -n "${BASH_VERSION:-}" ]]; then
+  ok "bash — $BASH_VERSION"
+else
+  warn_check "not running under bash; scripts target bash 3.2 or newer"
+fi
+
+log ""
+info "Optional tools"
+report_optional gh "GitHub CLI is used for issues and Pull Requests." \
+  "https://cli.github.com/"
+report_optional jq "Faster JSON handling; Python is used as a fallback." \
+  "https://jqlang.github.io/jq/"
+report_optional yq "Stricter YAML validation than the built-in parser." \
+  "https://github.com/mikefarah/yq"
+report_optional shellcheck "Lints the repository scripts." \
+  "https://www.shellcheck.net/"
+report_optional actionlint "Validates GitHub Actions workflows." \
+  "https://github.com/rhysd/actionlint"
+report_optional gitleaks "Scans for committed secrets before a Pull Request." \
+  "https://github.com/gitleaks/gitleaks"
+report_optional task "Runs the Taskfile convenience wrappers." \
+  "https://taskfile.dev/"
+
+log ""
+info "Runtime and package manager"
+if [[ -f "$REPO_ROOT/package.json" ]]; then
+  if pm="$(node_package_manager)"; then
+    ok "Node package manager: $pm"
+  else
+    warn_check "package.json found but no package manager on PATH"
+  fi
+else
+  skip "no package.json — this template is language-neutral"
+fi
+for runtime in node python3 go cargo; do
+  if have "$runtime"; then ok "runtime available: $runtime"; fi
+done
+
+log ""
+info "Container runtime (optional)"
+if have docker; then
+  if docker info >/dev/null 2>&1; then
+    ok "docker is installed and the daemon is responding"
+  else
+    warn_check "docker is installed but the daemon is not responding"
+  fi
+elif have podman; then
+  ok "podman is installed"
+else
+  skip "no container runtime — only needed if your project uses one"
+fi
+
+log ""
+info "Repository"
+if in_git_repo; then
+  ok "git repository at $REPO_ROOT"
+  ok "branch: $(current_branch)  commit: $(current_commit | cut -c1-12)"
+  if remote="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null)"; then
+    ok "remote origin: $remote"
+  else
+    warn_check "no 'origin' remote configured. Add one before using Pull Requests:
+     git remote add origin <URL>"
+  fi
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]]; then
+    warn_check "working tree has uncommitted changes"
+  else
+    ok "working tree is clean"
+  fi
+  worktrees="$(git -C "$REPO_ROOT" worktree list 2>/dev/null | wc -l | tr -d ' ')"
+  ok "worktrees registered: $worktrees"
+else
+  fail_check "not a git repository. Run 'git init' in $REPO_ROOT"
+fi
+
+log ""
+info "Authentication"
+if have gh; then
+  if gh auth status >/dev/null 2>&1; then
+    ok "GitHub CLI is authenticated"
+  else
+    warn_check "GitHub CLI is not authenticated. Run: gh auth login
+     (not required for local template work)"
+  fi
+else
+  skip "GitHub CLI not installed — authentication not checked"
+fi
+
+log ""
+info "Local configuration"
+if [[ -f "$REPO_ROOT/.agents/local-bindings.yml" ]]; then
+  ok ".agents/local-bindings.yml present"
+  if in_git_repo && git -C "$REPO_ROOT" ls-files --error-unmatch \
+       .agents/local-bindings.yml >/dev/null 2>&1; then
+    fail_check ".agents/local-bindings.yml is tracked by Git. It must stay local:
+     git rm --cached .agents/local-bindings.yml"
+  fi
+else
+  warn_check "no .agents/local-bindings.yml. Optional, but useful:
+     cp .agents/local-bindings.example.yml .agents/local-bindings.yml"
+fi
+if [[ -f "$REPO_ROOT/project.env" ]]; then
+  ok "project.env present — quality scripts will use it"
+else
+  warn_check "no project.env. Quality scripts will report SKIP until you create
+     one: cp project.env.example project.env"
+fi
+
+log ""
+info "Configured project commands"
+for kind in format lint typecheck test build; do
+  if command="$(project_command "$kind" 2>/dev/null)"; then
+    ok "$kind -> $command"
+  else
+    warn_check "$kind is not configured — ./scripts/$kind will report SKIP"
+  fi
+done
+
+log ""
+info "Generated instruction drift"
+if python_bin >/dev/null; then
+  if "$(python_bin)" "$LIB_DIR/shimgen.py" --check >/dev/null 2>&1; then
+    ok "vendor shims match their adapters"
+  else
+    fail_check "vendor instruction files have drifted.
+     Run: ./scripts/sync-agent-instructions"
+  fi
+else
+  skip "drift check needs python3"
+fi
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  error "$FAILURES required check(s) failed, $WARNINGS warning(s)."
+  exit 1
+fi
+if [[ "$WARNINGS" -gt 0 ]]; then
+  if [[ "$STRICT" -eq 1 ]]; then
+    error "$WARNINGS warning(s) and --strict was requested."
+    exit 1
+  fi
+  warn "$WARNINGS warning(s). Nothing is blocking basic template use."
+  exit 0
+fi
+ok "Everything checks out."

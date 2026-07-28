@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+#
+# tests/run — run the repository's script tests.
+#
+# Each file in tests/scripts/ is an independent Bash script. They work in
+# temporary directories and never modify this working tree.
+
+set -Eeuo pipefail
+
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE_ROOT="$(cd "$TESTS_DIR/.." && pwd)"
+export TEMPLATE_ROOT
+# Tests run scripts inside temporary sandbox repositories. Any REPO_ROOT
+# inherited from a calling script (./scripts/test, ./scripts/check) would point
+# at this repository instead.
+unset REPO_ROOT
+
+usage() {
+  cat <<'EOF'
+Usage: ./tests/run [name ...]
+
+Runs every test file in tests/scripts/, or only those whose file name contains
+one of the given names.
+
+Options:
+  -h, --help   Show this help
+
+Exit status: 0 if every test file passed, 1 otherwise.
+EOF
+}
+
+FILTERS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    *) FILTERS+=("$1"); shift ;;
+  esac
+done
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  RED=$'\033[31m'; GREEN=$'\033[32m'; BOLD=$'\033[1m'; RESET=$'\033[0m'
+else
+  RED=""; GREEN=""; BOLD=""; RESET=""
+fi
+
+if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then
+  printf 'SKIP: python3 is not installed; the script tests need it.\n'
+  exit 0
+fi
+
+files=()
+while IFS= read -r file; do
+  if [[ "${#FILTERS[@]}" -gt 0 ]]; then
+    keep=0
+    for filter in "${FILTERS[@]}"; do
+      [[ "$(basename "$file")" == *"$filter"* ]] && keep=1
+    done
+    [[ "$keep" -eq 1 ]] || continue
+  fi
+  files+=("$file")
+done < <(find "$TESTS_DIR/scripts" -type f -name '*.sh' | sort)
+
+if [[ "${#files[@]}" -eq 0 ]]; then
+  printf 'No test files matched.\n'
+  exit 1
+fi
+
+printf '%sRunning %d test file(s)%s\n' "$BOLD" "${#files[@]}" "$RESET"
+
+failed=0
+passed=0
+for file in "${files[@]}"; do
+  name="$(basename "$file")"
+  printf '\n%s▶ %s%s\n' "$BOLD" "$name" "$RESET"
+  if bash "$file"; then
+    passed=$((passed + 1))
+  else
+    printf '%s  ✗ %s failed%s\n' "$RED" "$name" "$RESET"
+    failed=$((failed + 1))
+  fi
+done
+
+printf '\n%s────────────────────────────%s\n' "$BOLD" "$RESET"
+if [[ "$failed" -gt 0 ]]; then
+  printf '%s%d file(s) failed%s, %d passed\n' "$RED" "$failed" "$RESET" "$passed"
+  exit 1
+fi
+printf '%sAll %d test file(s) passed%s\n' "$GREEN" "$passed" "$RESET"

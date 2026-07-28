@@ -1,0 +1,119 @@
+name: Defect
+description: Something behaves differently from what was agreed.
+title: "fix: "
+labels: ["type:defect", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A defect needs reproduction steps and an expected behaviour. Without
+        both, nobody can verify the fix — including you.
+  - type: input
+    id: owner
+    attributes:
+      label: Human owner
+      placeholder: "@handle"
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: Current behaviour
+      description: What actually happens, including any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What should happen, and what says so (issue, PRD, ADR, docs).
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Exact steps, from a known starting state.
+      value: |
+        1.
+        2.
+        3.
+        Observed:
+        Expected:
+    validations:
+      required: true
+  - type: input
+    id: since
+    attributes:
+      label: First seen
+      description: Version, commit SHA or date, if known.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, runtime version, browser — whatever is relevant.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: >-
+        Numbered, observable. A defect fix normally includes a regression test
+        that fails before the change and passes after it.
+      value: |
+        AC1. The reproduction steps above no longer produce the fault.
+        AC2. A regression test fails before the fix and passes after it.
+    validations:
+      required: true
+  - type: textarea
+    id: exclusions
+    attributes:
+      label: Explicit exclusions
+      description: Related problems that this issue will not fix.
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      options:
+        - "low — isolated, easily reverted"
+        - "medium — touches shared code or data"
+        - "high — security, data, migrations, or hard to reverse"
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity for users
+      options:
+        - "cosmetic"
+        - "workaround exists"
+        - "blocks a common task"
+        - "data loss, security, or complete outage"
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Suggested verification
+      value: |
+        ./scripts/check
+  - type: dropdown
+    id: documentation
+    attributes:
+      label: Documentation impact
+      options:
+        - none
+        - README
+        - user guide
+        - developer guide
+        - architecture
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: The reproduction steps work from a clean state.
+          required: true
+        - label: No credentials, tokens or personal data are included above.
+          required: true

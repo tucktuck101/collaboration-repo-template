@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+#
+# sync-agent-instructions — regenerate the vendor instruction shims.
+
+set -Eeuo pipefail
+SCRIPT_NAME="sync-agent-instructions"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/sync-agent-instructions [--list]
+
+Regenerates every vendor instruction shim from:
+
+  AGENTS.md                          canonical policy (never duplicated)
+  .agents/adapters/_shim-core.md     the body shared by every shim
+  .agents/adapters/<vendor>.md       the vendor-specific block
+
+Generated files carry a "GENERATED FILE — DO NOT EDIT BY HAND" banner. To
+change one, edit its adapter and run this script again.
+
+Options:
+  --list       Show which adapter generates which file, and change nothing
+  -h, --help   Show this help
+
+Exit status: 0 on success. Files are rewritten only when their content changes.
+EOF
+}
+
+MODE="--write"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --list) MODE="--list"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+require_python
+REPO_ROOT="$REPO_ROOT" "$(python_bin)" "$LIB_DIR/shimgen.py" "$MODE" || {
+  die "shim generation failed. Check the adapter frontmatter and shim markers."
+}
+
+if [[ "$MODE" == "--write" ]]; then
+  ok "Vendor shims are in sync with .agents/adapters/."
+  if in_git_repo && [[ -n "$(git -C "$REPO_ROOT" status --porcelain -- \
+       CLAUDE.md GEMINI.md .github/copilot-instructions.md .cursor 2>/dev/null)" ]]; then
+    log "Commit the regenerated files with the adapter change that caused them."
+  fi
+fi

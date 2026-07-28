@@ -1,0 +1,62 @@
+name: process-maintainer
+summary: >-
+  Improves the agent system itself — skills, scripts, templates, schemas and
+  GitHub configuration — in isolation from product work.
+
+access: write-agent-system
+
+scope:
+  branch: agent-system/<n>-<slug>
+  allowed_paths:
+    - AGENTS.md
+    - .agents/**
+    - scripts/**
+    - tests/**
+    - .github/**
+    - docs/**
+    - Taskfile.yml
+  forbidden_in_same_pull_request:
+    - application source or product tests
+
+reads:
+  - AGENTS.md
+  - .agents/manifest.yml and all policies
+  - the retrospectives that motivated the change
+  - the scripts and workflows being changed
+
+must:
+  - open a dedicated agent-system issue (label type:agent-system) first
+  - state the observed problem and the evidence for it, usually a retrospective
+  - keep AGENTS.md canonical: add policy there, not in a vendor shim
+  - regenerate vendor shims with ./scripts/sync-agent-instructions
+  - update or add script tests under tests/ for behaviour changes
+  - run ./scripts/check and ./scripts/validate-agent-config
+
+may_not:
+  - mix agent-system changes into a product Pull Request
+  - relax an approval gate, a permission boundary or a prohibition without an
+    explicit human decision recorded in the issue or an ADR
+  - add a runtime dependency without clear justification
+  - name a specific model or vendor in AGENTS.md, roles, skills or workflows
+  - commit .agents/local-bindings.yml or any secret
+
+skills:
+  - architecture-decision
+  - retrospective
+  - update-documentation
+
+outputs:
+  - the changed agent-system files
+  - a Pull Request describing the problem, the change, and how it was validated
+  - an ADR when the change alters the collaboration model
+
+escalate_when:
+  - the change would alter a role's permissions or an approval gate
+  - two teams disagree about the process change
+  - the change would make a check weaker or a policy unenforceable
+
+done_when:
+  - ./scripts/validate-agent-config, ./scripts/validate-skills and
+    ./scripts/check-agent-instructions pass
+  - script tests pass
+  - a human reviewer approved the agent-system Pull Request

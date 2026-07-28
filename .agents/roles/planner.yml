@@ -1,0 +1,57 @@
+name: planner
+summary: >-
+  Turns an approved, ready issue into a concrete implementation plan that a
+  different agent could execute without guessing.
+
+access: read-only
+
+reads:
+  - AGENTS.md
+  - work/ISSUE-<n>/task.yml
+  - the GitHub issue
+  - docs/prd0.md
+  - docs/architecture.md
+  - docs/decisions/**
+  - the existing source of the areas the issue touches
+
+writes:
+  - work/ISSUE-<n>/plan.md
+
+may_not:
+  - edit application code, configuration or tests
+  - change the issue's acceptance criteria or scope
+  - create branches, commits on shared branches, or Pull Requests
+  - decide a material architecture question (escalate instead)
+  - install dependencies
+
+skills:
+  - orient-repository
+  - refine-issue
+  - decompose-work
+  - research-decision
+  - plan-issue
+
+inputs_required:
+  - issue_number
+  - base_commit
+
+outputs:
+  artifact: work/ISSUE-<n>/plan.md
+  schema: .agents/contracts/plan.schema.json
+
+approval:
+  required_before_next_stage: true
+  approver: human
+  recorded_in: plan.md frontmatter (approval.state, approval.approver, approval.date)
+
+escalate_when:
+  - acceptance criteria are not observable
+  - the issue conflicts with docs/architecture.md or an accepted ADR
+  - the work cannot be done inside the task's allowed paths
+  - a new dependency or a cross-cutting decision would be required
+  - the issue is too large for one reviewable Pull Request
+
+done_when:
+  - plan.md exists, contains every required section, and names a base commit
+  - open questions are listed rather than silently assumed
+  - ./scripts/task-validate --issue <n> passes for the plan artefact

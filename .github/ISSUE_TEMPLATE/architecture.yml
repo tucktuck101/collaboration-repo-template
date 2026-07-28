@@ -1,0 +1,90 @@
+name: Architecture decision
+description: Propose a material, cross-cutting or hard-to-reverse decision.
+title: "adr: "
+labels: ["type:architecture", "status:triage", "risk:medium"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An agent may draft the ADR. **Only a human accepts one.** Implementation
+        happens in a separate issue after acceptance.
+  - type: input
+    id: owner
+    attributes:
+      label: Human owner
+      placeholder: "@handle"
+    validations:
+      required: true
+  - type: textarea
+    id: decision
+    attributes:
+      label: The decision to make
+      description: One sentence, phrased as a question.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: >-
+        What is true today, and what forces make this a decision rather than an
+        obvious choice.
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: Options
+      description: At least three, including doing nothing.
+      value: |
+        A. Do nothing —
+        B.
+        C.
+    validations:
+      required: true
+  - type: textarea
+    id: consequences
+    attributes:
+      label: Expected consequences
+      description: What becomes easier, what becomes harder, what must be maintained.
+    validations:
+      required: true
+  - type: input
+    id: reversal
+    attributes:
+      label: Reversal cost
+      description: What it would take to undo this in six months.
+    validations:
+      required: true
+  - type: input
+    id: supersedes
+    attributes:
+      label: Supersedes
+      description: An existing ADR this would replace, if any.
+      placeholder: ADR-0003
+  - type: textarea
+    id: deciders
+    attributes:
+      label: Who must agree
+      description: Name the humans whose agreement is required.
+    validations:
+      required: true
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      options:
+        - "low"
+        - "medium"
+        - "high"
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I understand an agent may draft the ADR, but only a human accepts it.
+          required: true
+        - label: Implementation will be a separate issue.
+          required: true

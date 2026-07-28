@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+#
+# test — run the project's tests, and this repository's own script tests.
+
+set -Eeuo pipefail
+SCRIPT_NAME="test"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/test [--only-project | --only-scripts] [-- <extra args>]
+
+Two independent suites:
+
+  1. Project tests — from TEST_CMD in project.env, a "test" script in
+     package.json, or a "test" Makefile target. Reports SKIP when the project
+     has not configured one.
+
+  2. Script tests — the template's own Bash tests in tests/scripts/. They run
+     in temporary directories and never touch your working tree.
+
+Options:
+  --only-project   Run only the project test command
+  --only-scripts   Run only the template's script tests
+  -h, --help       Show this help
+
+Exit status: non-zero if any suite that actually ran failed.
+EOF
+}
+
+RUN_PROJECT=1
+RUN_SCRIPTS=1
+EXTRA=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --only-project) RUN_SCRIPTS=0; shift ;;
+    --only-scripts) RUN_PROJECT=0; shift ;;
+    --) shift; EXTRA=("$@"); break ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+status=0
+
+if [[ "$RUN_PROJECT" -eq 1 ]]; then
+  run_project_stage test "project tests" || status=1
+fi
+
+if [[ "$RUN_SCRIPTS" -eq 1 ]]; then
+  if [[ -x "$REPO_ROOT/tests/run" ]]; then
+    info "script tests: tests/run"
+    if "$REPO_ROOT/tests/run" "${EXTRA[@]+"${EXTRA[@]}"}"; then
+      ok "script tests passed"
+    else
+      error "script tests failed"
+      status=1
+    fi
+  else
+    skip "script tests: tests/run not found or not executable"
+  fi
+fi
+
+exit "$status"

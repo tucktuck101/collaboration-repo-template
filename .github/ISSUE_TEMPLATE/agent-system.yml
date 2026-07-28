@@ -1,0 +1,99 @@
+name: Agent-system improvement
+description: Change a skill, script, template, instruction file or workflow.
+title: "agent-system: "
+labels: ["type:agent-system", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Agent-system changes get their own issue, branch (`agent-system/<n>-<slug>`)
+        and Pull Request. Never mix them into a product change — the reviewer
+        cannot see both clearly at once.
+  - type: input
+    id: owner
+    attributes:
+      label: Human owner
+      placeholder: "@handle"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Observed problem
+      description: >-
+        What actually went wrong, on which issue. Retrospectives are the best
+        evidence; link them.
+      placeholder: On #42 the builder missed the data migration because the plan template never asks about it.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Links to retrospectives, verification findings, review comments or commits.
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: What should change
+      options:
+        - "skill (.agents/skills/**)"
+        - "script (scripts/**)"
+        - "template (.agents/templates/**)"
+        - "contract (.agents/contracts/**)"
+        - "canonical instructions (AGENTS.md)"
+        - "vendor adapter (.agents/adapters/**)"
+        - "workflow or GitHub config (.github/**)"
+        - "policy (.agents/policies/**)"
+    validations:
+      required: true
+  - type: input
+    id: path
+    attributes:
+      label: Specific path
+      placeholder: .agents/templates/plan.md
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Specific enough to implement. "Improve the plan skill" is not.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      value: |
+        AC1. <the artefact change>, observed by: <script or inspection>
+        AC2. ./scripts/check passes, including validate-agent-config and validate-skills.
+        AC3. Script tests cover any behaviour change.
+    validations:
+      required: true
+  - type: textarea
+    id: signal
+    attributes:
+      label: How we will know it worked
+      description: The observable difference on the next similar issue.
+    validations:
+      required: true
+  - type: dropdown
+    id: policy_change
+    attributes:
+      label: Does this weaken a gate, a permission or a prohibition?
+      options:
+        - "no"
+        - "yes — an explicit human decision is required, and probably an ADR"
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: This will be a separate branch and Pull Request from any product work.
+          required: true
+        - label: No vendor or model name will be introduced into AGENTS.md, roles, skills or workflows.
+          required: true

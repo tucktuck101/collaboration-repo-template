@@ -1,0 +1,4 @@
+# Broken indentation: the second key is indented under a scalar value.
+name: fixture
+role: planner
+    stray: value

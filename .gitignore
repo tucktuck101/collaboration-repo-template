@@ -1,0 +1,46 @@
+# --- Agent collaboration template ---------------------------------------
+# Local, per-developer binding of workflow stages to coding-agent vendors.
+# The committed example is .agents/local-bindings.example.yml
+.agents/local-bindings.yml
+
+# Local worktrees created by scripts/worktree-create
+.worktrees/
+
+# Generated context manifests (scripts/context-pack)
+work/**/context/
+
+# Local secrets and environment overrides. Never commit these.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+!secrets.example.*
+
+# --- Editors and operating systems ---------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*~
+
+# --- Common language / tooling artefacts ---------------------------------
+node_modules/
+dist/
+build/
+out/
+coverage/
+.cache/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.tox/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+target/
+vendor/

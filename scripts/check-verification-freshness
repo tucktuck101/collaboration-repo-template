@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+#
+# check-verification-freshness — is the verification current for this head?
+
+set -Eeuo pipefail
+SCRIPT_NAME="check-verification-freshness"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/check-verification-freshness --issue <number> [options]
+
+Fails when the independent verification does not apply to the code that is
+about to be merged. Specifically, it fails when:
+
+  * work/ISSUE-<n>/verification.md is missing
+  * it has no result_commit, or the SHA is malformed
+  * required verification metadata is missing or invalid (schema)
+  * the verified result_commit is not the current branch head
+
+A verdict of CHANGES_REQUIRED or BLOCKED also fails: the change is not ready.
+PASS_WITH_FOLLOW_UP passes, and lists the follow-up issues.
+
+Commits that only touch work/ISSUE-<n>/** after the verified commit are
+reported as a warning rather than a failure — documenting a review does not
+invalidate it. Any other commit does invalidate it.
+
+Options:
+  --issue <number>   Issue number (required)
+  --head <ref>       Compare against this ref instead of HEAD
+  --allow-verdict <v>  Additionally accept this verdict (repeatable)
+  -h, --help         Show this help
+
+Exit status: 0 when the verification is current and passing, 1 otherwise.
+EOF
+}
+
+ISSUE=""; HEAD_REF="HEAD"; EXTRA_VERDICTS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --issue) ISSUE="${2:-}"; shift 2 ;;
+    --issue=*) ISSUE="${1#*=}"; shift ;;
+    --head) HEAD_REF="${2:-}"; shift 2 ;;
+    --allow-verdict) EXTRA_VERDICTS+=("${2:-}"); shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option '$1'" ;;
+  esac
+done
+
+ISSUE="$(validate_issue_number "$ISSUE")"
+DIR="$(issue_dir "$ISSUE")"
+REL="work/ISSUE-$ISSUE"
+REPORT="$DIR/verification.md"
+
+if [[ ! -f "$REPORT" ]]; then
+  error "no verification report: $REL/verification.md
+     An independent verifier must review this change before it merges.
+     Start with: ./scripts/context-pack --issue $ISSUE --role verifier"
+  exit 1
+fi
+
+if ! output="$(agentkit validate \
+      --schema "$REPO_ROOT/.agents/contracts/verification.schema.json" \
+      --data "$REPORT" --kind frontmatter --label verification.md --quiet 2>&1)"; then
+  error "verification metadata is invalid:"
+  printf '%s\n' "$output" | sed 's/^/       /'
+  exit 1
+fi
+ok "verification metadata is valid"
+
+RESULT="$(agentkit get "$REPORT" result_commit --kind frontmatter --default "" 2>/dev/null || true)"
+VERDICT="$(agentkit get "$REPORT" verdict --kind frontmatter --default "" 2>/dev/null || true)"
+
+if [[ -z "$RESULT" || "$RESULT" == "UNKNOWN" || "$RESULT" == "NONE" ]]; then
+  error "$REL/verification.md records no result_commit.
+     A verification must name the exact commit it reviewed."
+  exit 1
+fi
+if ! is_full_sha "$RESULT"; then
+  error "result_commit '$RESULT' is not a 40-character commit SHA."
+  exit 1
+fi
+
+info "Verification for issue #$ISSUE"
+log "  verdict:       $VERDICT"
+log "  result commit: ${RESULT:0:12}"
+
+accepted=0
+for allowed in PASS PASS_WITH_FOLLOW_UP ${EXTRA_VERDICTS[@]+"${EXTRA_VERDICTS[@]}"}; do
+  [[ "$VERDICT" == "$allowed" ]] && accepted=1
+done
+if [[ "$accepted" -eq 0 ]]; then
+  error "verdict '$VERDICT' does not permit merging.
+     Resolve the findings (address-review skill), then reverify."
+  exit 1
+fi
+
+if ! in_git_repo; then
+  warn "not a git repository — cannot compare with a branch head."
+  exit 0
+fi
+
+if ! commit_exists "$HEAD_REF"; then
+  error "ref '$HEAD_REF' does not exist in this repository"
+  exit 1
+fi
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse "${HEAD_REF}^{commit}")"
+log "  current head:  ${HEAD_SHA:0:12} ($(current_branch))"
+
+if [[ "$HEAD_SHA" == "$RESULT" ]]; then
+  ok "verification is current: it reviewed the exact head commit."
+  exit 0
+fi
+
+if ! commit_exists "$RESULT"; then
+  error "the verified commit ${RESULT:0:12} is not in this repository.
+     Fetch the branch, or reverify at the current head."
+  exit 1
+fi
+
+if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$RESULT" "$HEAD_SHA" 2>/dev/null; then
+  error "the verified commit ${RESULT:0:12} is not an ancestor of ${HEAD_SHA:0:12}.
+     The branch was rewritten or diverged. Reverify at the current head."
+  exit 1
+fi
+
+# What changed since the verification?
+changed_outside=0
+while IFS= read -r file; do
+  [[ -n "$file" ]] || continue
+  if [[ "$file" != "$REL/"* ]]; then
+    changed_outside=$((changed_outside + 1))
+    log "     changed since verification: $file"
+  fi
+done < <(git -C "$REPO_ROOT" diff --name-only "$RESULT".."$HEAD_SHA")
+
+if [[ "$changed_outside" -gt 0 ]]; then
+  error "$changed_outside file(s) changed after the verified commit ${RESULT:0:12}.
+     Material changes after verification require reverification
+     (.agents/policies/approvals.yml, gate 'verification-passed')."
+  exit 1
+fi
+
+warn "commits exist after the verified commit, but they only touch $REL/.
+     Documenting the review does not invalidate it; confirm this is the case."
+ok "verification accepted for ${HEAD_SHA:0:12}."

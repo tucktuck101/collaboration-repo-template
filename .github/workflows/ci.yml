@@ -1,0 +1,49 @@
+# CI — runs the same command you run locally: ./scripts/check
+#
+# Deliberately thin. All logic lives in the repository scripts so that a CI
+# failure is reproducible with one command on a laptop.
+
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Cancel superseded runs for the same branch or Pull Request.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Repository check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        # Pinned to a release tag. Maintainers: pin to a full commit SHA
+        # before relying on this workflow in production. See
+        # docs/github-setup.md -> "Pinning actions".
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Show environment
+        run: |
+          echo "bash:   ${BASH_VERSION}"
+          python3 --version
+          git --version
+
+      - name: Environment doctor (informational)
+        continue-on-error: true
+        run: ./scripts/doctor
+
+      - name: Run the full check
+        run: ./scripts/check

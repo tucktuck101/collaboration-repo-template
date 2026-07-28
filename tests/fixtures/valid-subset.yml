@@ -1,0 +1,42 @@
+# Every YAML construct the bundled parser is expected to handle.
+name: fixture
+version: "0.1"
+enabled: true
+disabled: false
+missing: null
+tilde: ~
+count: 42
+ratio: 1.5
+quoted_single: 'it''s fine'
+quoted_double: "a \"quoted\" value"
+url: https://example.invalid/path
+flow_list: [one, two, three]
+flow_map: {a: 1, b: two}
+empty_list: []
+nested:
+  level_two:
+    level_three: deep
+    numbers:
+      - 1
+      - 2
+list_of_scalars:
+  - first
+  - second
+list_of_maps:
+  - id: a
+    label: "Alpha"
+  - id: b
+    label: "Beta"
+    nested:
+      key: value
+literal_block: |
+  line one
+  line two
+folded_block: >
+  folded line one
+  folded line two
+literal_stripped: |-
+  no trailing newline
+continued_scalar: this scalar continues
+  onto a second line
+trailing: done

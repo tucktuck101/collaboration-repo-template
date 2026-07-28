@@ -1,0 +1,139 @@
+# Agent system manifest
+#
+# A single, readable description of how agents participate in this repository.
+# Scripts read this file; humans should be able to read it just as easily.
+# Validated by ./scripts/validate-agent-config.
+
+version: "0.1"
+
+instructions:
+  # The one canonical instruction file. Everything else defers to it.
+  canonical: AGENTS.md
+  # Generated, thin vendor shims. Regenerate with ./scripts/sync-agent-instructions.
+  generated:
+    - CLAUDE.md
+    - GEMINI.md
+    - .github/copilot-instructions.md
+    - .cursor/rules/agents.mdc
+    - .agents/adapters/generated/codex-shim.md
+  adapters_root: .agents/adapters
+
+paths:
+  skills_root: .agents/skills
+  roles_root: .agents/roles
+  policies_root: .agents/policies
+  contracts_root: .agents/contracts
+  templates_root: .agents/templates
+  work_root: work
+  scripts_root: scripts
+
+roles:
+  planner:
+    definition: .agents/roles/planner.yml
+    access: read-only
+    writes: [work/ISSUE-<n>/plan.md]
+    skills: [orient-repository, refine-issue, decompose-work, research-decision, plan-issue]
+  builder:
+    definition: .agents/roles/builder.yml
+    access: write-scoped
+    writes: [task scope.allowed_paths, work/ISSUE-<n>/build-handoff.md]
+    skills: [build-issue, address-review, update-documentation]
+  verifier:
+    definition: .agents/roles/verifier.yml
+    access: read-only
+    writes: [work/ISSUE-<n>/verification.md]
+    skills: [verify-change, security-review]
+  integrator:
+    definition: .agents/roles/integrator.yml
+    access: write-integration
+    writes: [integration branch, work/integration/<date>-notes.md]
+    skills: [integrate-branches]
+  process-maintainer:
+    definition: .agents/roles/process-maintainer.yml
+    access: write-agent-system
+    writes: [AGENTS.md, .agents/**, scripts/**, .github/**]
+    skills: [architecture-decision, retrospective, update-documentation]
+
+artifacts:
+  # Required per-issue artefacts, in the order they are produced.
+  - id: task
+    path: work/ISSUE-<n>/task.yml
+    template: .agents/templates/task.yml
+    schema: .agents/contracts/task.schema.json
+    format: yaml
+    produced_by: human
+  - id: plan
+    path: work/ISSUE-<n>/plan.md
+    template: .agents/templates/plan.md
+    schema: .agents/contracts/plan.schema.json
+    format: markdown+frontmatter
+    produced_by: planner
+  - id: build-handoff
+    path: work/ISSUE-<n>/build-handoff.md
+    template: .agents/templates/build-handoff.md
+    schema: .agents/contracts/handoff.schema.json
+    format: markdown+frontmatter
+    produced_by: builder
+  - id: verification
+    path: work/ISSUE-<n>/verification.md
+    template: .agents/templates/verification.md
+    schema: .agents/contracts/verification.schema.json
+    format: markdown+frontmatter
+    produced_by: verifier
+  - id: retrospective
+    path: work/ISSUE-<n>/retrospective.md
+    template: .agents/templates/retrospective.md
+    schema: .agents/contracts/run.schema.json
+    format: markdown+frontmatter
+    produced_by: any
+    required: false
+
+approval_gates:
+  - id: issue-ready
+    before: plan
+    approver: human
+    evidence: issue has label status:ready and observable acceptance criteria
+  - id: plan-approved
+    before: build
+    approver: human
+    evidence: plan.md frontmatter approval.state == approved with an approver
+  - id: verification-passed
+    before: merge
+    approver: human
+    evidence: verification.md verdict is PASS or PASS_WITH_FOLLOW_UP for the current head
+  - id: architecture-accepted
+    before: implementing a material cross-cutting decision
+    approver: human
+    evidence: ADR status changed from proposed to accepted by a human
+  - id: merge
+    before: main
+    approver: human
+    evidence: human review approval and a human-performed merge
+
+rules:
+  issue_required: true            # no implementation work without a GitHub issue
+  one_human_owner_per_issue: true
+  one_branch_per_issue: true
+  one_writer_per_branch: true     # only one write agent on a branch at a time
+  worktree_per_write_agent: true
+  plan_before_build: true
+  independent_verification: true  # fresh context; different vendor or model preferred
+  verification_must_match_head: true
+  human_merge_required: true
+  agent_merge_forbidden: true
+  agent_system_changes_isolated: true  # own issue and own Pull Request
+  record_commit_shas: true
+  no_agent_to_agent_messaging: true    # out of scope for version 0.1
+
+policies:
+  permissions: .agents/policies/permissions.yml
+  approvals: .agents/policies/approvals.yml
+  branching: .agents/policies/branching.md
+  context_management: .agents/policies/context-management.md
+  prohibited_actions: .agents/policies/prohibited-actions.md
+
+local_bindings:
+  # Per-developer, git-ignored mapping of stage -> vendor. Never committed.
+  file: .agents/local-bindings.yml
+  example: .agents/local-bindings.example.yml
+  committed: false

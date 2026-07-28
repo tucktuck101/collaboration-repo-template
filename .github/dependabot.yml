@@ -1,0 +1,61 @@
+# Dependabot configuration.
+#
+# GitHub Actions updates are enabled because this template ships workflows.
+# Every other ecosystem is commented out: enabling one whose manifest does not
+# exist produces a permanent Dependabot error on the repository. Uncomment the
+# block that matches your project after you add its manifest.
+#
+# Dependabot Pull Requests follow the same rules as any other change: a human
+# reviews and a human merges. Do not enable auto-merge.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - "area:dependencies"
+      - "area:github-config"
+      - "status:triage"
+    commit-message:
+      prefix: "chore(actions)"
+
+  # --- Uncomment the ecosystem your project actually uses --------------------
+  #
+  # - package-ecosystem: npm
+  #   directory: "/"
+  #   schedule:
+  #     interval: weekly
+  #   open-pull-requests-limit: 5
+  #   labels: ["area:dependencies", "status:triage"]
+  #   commit-message:
+  #     prefix: "chore(deps)"
+  #   groups:
+  #     development-dependencies:
+  #       dependency-type: development
+  #
+  # - package-ecosystem: pip
+  #   directory: "/"
+  #   schedule:
+  #     interval: weekly
+  #   labels: ["area:dependencies", "status:triage"]
+  #
+  # - package-ecosystem: gomod
+  #   directory: "/"
+  #   schedule:
+  #     interval: weekly
+  #   labels: ["area:dependencies", "status:triage"]
+  #
+  # - package-ecosystem: cargo
+  #   directory: "/"
+  #   schedule:
+  #     interval: weekly
+  #   labels: ["area:dependencies", "status:triage"]
+  #
+  # - package-ecosystem: docker
+  #   directory: "/"
+  #   schedule:
+  #     interval: weekly
+  #   labels: ["area:dependencies", "status:triage"]

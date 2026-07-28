@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+#
+# check-agent-instructions — fail if a generated vendor shim has drifted.
+
+set -Eeuo pipefail
+SCRIPT_NAME="check-agent-instructions"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/check-agent-instructions
+
+Regenerates every vendor shim in memory and compares it with what is committed.
+Fails, with a diff, if any generated file was hand-edited or is out of date.
+
+It also checks that:
+  * AGENTS.md exists and is the canonical instruction file
+  * each generated file carries the GENERATED banner
+  * no vendor shim redefines policy that belongs in AGENTS.md
+    (a shim that grows past a size threshold is reported as a warning)
+
+Fix any failure with: ./scripts/sync-agent-instructions
+
+Options:
+  -h, --help   Show this help
+
+Exit status: 0 when in sync, 1 when drifted.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) usage >&2; die "unknown option '$1'" ;;
+esac
+
+require_python
+FAILURES=0
+WARNINGS=0
+
+info "Canonical instructions"
+if [[ -f "$REPO_ROOT/AGENTS.md" ]]; then
+  ok "AGENTS.md present"
+else
+  error "AGENTS.md is missing — it is the canonical instruction file"
+  FAILURES=$((FAILURES + 1))
+fi
+
+log ""
+info "Generated vendor shims"
+if output="$(REPO_ROOT="$REPO_ROOT" "$(python_bin)" "$LIB_DIR/shimgen.py" --check 2>&1)"; then
+  ok "every vendor shim matches its adapter"
+else
+  error "vendor instruction drift detected:"
+  printf '%s\n' "$output" | sed 's/^/       /'
+  log ""
+  log "     Fix with: ./scripts/sync-agent-instructions"
+  FAILURES=$((FAILURES + 1))
+fi
+
+log ""
+info "Banner and size"
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  target="${line##*-> }"
+  path="$REPO_ROOT/$target"
+  [[ -f "$path" ]] || continue
+  if ! grep -q "GENERATED FILE" "$path"; then
+    error "$target does not carry the GENERATED banner"
+    FAILURES=$((FAILURES + 1))
+    continue
+  fi
+  lines="$(wc -l < "$path" | tr -d ' ')"
+  if [[ "$lines" -gt 160 ]]; then
+    warn "$target is $lines lines. A shim this long usually contains policy
+     that belongs in AGENTS.md."
+    WARNINGS=$((WARNINGS + 1))
+  else
+    ok "$target ($lines lines)"
+  fi
+done < <(REPO_ROOT="$REPO_ROOT" "$(python_bin)" "$LIB_DIR/shimgen.py" --list 2>/dev/null || true)
+
+log ""
+if [[ "$FAILURES" -gt 0 ]]; then
+  error "$FAILURES instruction problem(s), $WARNINGS warning(s)."
+  exit 1
+fi
+ok "Instructions are in sync ($WARNINGS warning(s))."

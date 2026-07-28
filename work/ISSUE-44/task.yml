@@ -1,0 +1,61 @@
+# Task contract for issue #44 — the local mirror of the GitHub issue.
+# Schema: .agents/contracts/task.schema.json
+# Validate: ./scripts/task-validate --issue 44
+#
+# Replace every <FILL_...> placeholder. Validation fails while any remain.
+
+artifact: task
+schema_version: "0.1"
+
+issue: 44
+title: "<FILL_TITLE>"
+type: feature            # feature | defect | research | architecture | agent-system | documentation
+risk: low                # low | medium | high
+owner: "<FILL_OWNER>"    # the accountable human
+status: triage           # triage | ready | planning | building | verification | blocked | done
+
+branch: issue/44-issue-44
+base_branch: main
+base_commit: "UNKNOWN"
+created: "2026-07-28"
+
+# Each criterion must be observable: a command someone can run, or a specific
+# inspection someone can perform. "Works correctly" is not a criterion.
+acceptance_criteria:
+  - id: AC1
+    statement: "<FILL_OBSERVABLE_OUTCOME>"
+    check: "<FILL_HOW_TO_OBSERVE_IT>"
+
+# What this issue deliberately does not change.
+exclusions:
+  - "<FILL_EXCLUSION>"
+
+# Other issues this one depends on, or blocks.
+dependencies: []
+
+# Known risks, in plain language.
+risks:
+  - "<FILL_RISK>"
+
+# Paths the builder may modify. scripts/check-scope compares the real diff
+# with this list. Keep it as narrow as the work honestly allows.
+scope:
+  allowed_paths:
+    - "work/ISSUE-44/**"
+    - "<FILL_ALLOWED_PATH>"
+  forbidden_paths:
+    - ".github/**"
+    - "scripts/**"
+    - ".agents/**"
+
+verification:
+  commands:
+    - "./scripts/check"
+  independence: different-vendor-preferred
+
+documentation_impact: none    # none | readme | architecture | adr | user-guide | developer-guide | multiple
+architecture_impact: none     # none | minor | material
+security_impact: none         # none | review-required
+
+links:
+  prd: docs/prd0.md
