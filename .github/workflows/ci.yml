@@ -31,7 +31,7 @@ jobs:
         # Pinned to a release tag. Maintainers: pin to a full commit SHA
         # before relying on this workflow in production. See
         # docs/github-setup.md -> "Pinning actions".
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
