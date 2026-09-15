@@ -76,7 +76,7 @@ jobs:
         # green while still surfacing the result.
         continue-on-error: true
         # Maintainers: pin to a full commit SHA before production use.
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@v5
         with:
           fail-on-severity: high
           comment-summary-in-pr: false
